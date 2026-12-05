@@ -1,0 +1,24 @@
+set: m1-v1
+seed: vietype-m1-v1
+
+raw:
+vie_sentences_detailed.tsv.bz2	641654	aadd1bd368886313e3581e84cf83ad0af679bf51b2c21b6281d4228fcfe4b866	Sat, 28 Nov 2026 06:37:09 GMT
+eng_sentences_detailed.tsv.bz2	35017075	a81306a6c9b2c69735604f55b1118a4eb578d6c08f3e8863eb00332235bd6f33	Sat, 28 Nov 2026 06:37:09 GMT
+kaikki.org-dictionary-Vietnamese.jsonl	83424329	186cd0a62d876dada70c9761bc05e598c8cf7b9a48e0aa518bab6c649e28d945	Thu, 03 Dec 2026 15:30:07 GMT
+
+counts:
+tuning	vi	13168
+tuning	vi+en	3000
+tuning	en	6000
+tuning	en+vi	2000
+tuning	all	24168
+locked	vi	13146
+locked	vi+en	3000
+locked	en	6000
+locked	en+vi	2000
+locked	all	24146
+
+outputs:
+tuning.tsv	1753178	f725d97333d729653b787d1ed6fcaafe3667f19145ad7db726ebd82e98607794
+locked.tsv.gz	776326	4fe7aa126784cd0d89dc93c5382737240d483415cab760c0d1698f2fc9ea3468
+glossary.tsv	72884	b79ce4766df0d8bb641c9d0dc2e4898d9852253c665773950f89e6e6de433c40

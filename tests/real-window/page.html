@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>vietype-test|loading</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 24px; }
+  input { font: inherit; display: block; margin: 8px 0 16px; width: 20em; }
+</style>
+</head>
+<body>
+<p>Test page for vietype. RealWindowTest.cs opens it, types into the boxes and reads the window
+title. Nothing leaves this page.</p>
+<label for="t">Normal box</label>
+<input id="t" type="text" autocomplete="off" spellcheck="false">
+<label for="m">Box that takes 3 characters</label>
+<input id="m" type="text" maxlength="3" autocomplete="off" spellcheck="false">
+<label for="p">Password box</label>
+<input id="p" type="password" autocomplete="off">
+<script>
+  // The window title carries the state to the test: which box has the focus and what each
+  // holds. A space shows as "_", because a browser joins several spaces in a title into one.
+  const t = document.getElementById('t'), m = document.getElementById('m'), p = document.getElementById('p');
+  // ?nomax in the address removes the short box, so Tab goes from the normal box to the password box.
+  const boxes = location.search === '?nomax' ? [t, p] : [t, m, p];
+  if (boxes.length === 2) { m.previousElementSibling.remove(); m.remove(); }
+  const u = s => s.replace(/ /g, '_');
+  function show() {
+    const a = document.activeElement;
+    const where = a === p ? 'p' : a === t ? 't' : a === m ? 'm' : '-';
+    document.title = 'vietype-test|' + where + '|' + u(t.value) + '|' + u(m.value) + '|' + u(p.value) + '|';
+  }
+  for (const el of boxes) for (const ev of ['input', 'focus', 'blur']) el.addEventListener(ev, show);
+  addEventListener('keydown', e => {
+    // F9 moves the focus to the next box. F2 empties the box with the focus. F4 empties all
+    // boxes and goes back to the first.
+    if (e.key === 'F9') { boxes[(boxes.indexOf(document.activeElement) + 1) % boxes.length].focus(); e.preventDefault(); }
+    if (e.key === 'F2') { if (boxes.includes(document.activeElement)) document.activeElement.value = ''; show(); e.preventDefault(); }
+    if (e.key === 'F4' && !e.altKey) { for (const el of boxes) el.value = ''; t.focus(); show(); e.preventDefault(); }
+  });
+  t.focus(); show();
+</script>
+</body>
+</html>

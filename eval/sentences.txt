@@ -1,0 +1,170 @@
+# Mixed Vietnamese and English test sentences for the language detection study.
+# Each line is the text the writer meant. Words with Vietnamese marks are typed as Telex
+# keys (tone key last); words without marks are typed as plain letters.
+# Written by Claude on 2026-12-03 to cover common chat topics and the known hard words
+# (test, mix, host, list, now, how, moon, hair). Lines starting with # are skipped.
+
+# Vietnamese chat with English words
+tối nay họp team về deadline của project nhé
+mai nộp file cho client trước mười giờ sáng
+anh check lại link drive giúp em với
+bug này fix xong chưa để em test lại
+em đã update slide cho buổi present chiều nay
+sếp vừa gửi feedback cho bản design mới
+cuối tuần đi cafe rồi chill một chút không
+outfit hôm nay của chị nhìn rất có vibe
+mood hôm nay không tốt lắm nên em muốn ở nhà
+shop này đang sale nửa giá cho mọi order online
+đơn hàng ship tới nhà rồi mà size bị nhỏ
+tối qua cả nhóm ngồi rank game tới hai giờ sáng
+story mới của nó được rất nhiều like và comment
+nhớ follow page để cập nhật thông tin nhé
+anh ấy là crush của em từ hồi cấp ba
+hôm nay em đi làm hair và nail ở tiệm gần nhà
+chị ơi spa này có gói massage nào rẻ không
+dạo này em tập gym mỗi sáng và ăn diet
+mua giúp em một ly matcha latte ít đường nha
+laptop của em bị lỗi keyboard nên gõ rất chậm
+anh đang setup lại máy để stream tối nay
+video này edit mất cả tuần mới xong
+clip hôm qua được hơn một triệu view rồi
+cái lens mới chụp chân dung rất đẹp
+chiều nay có buổi shoot concept mùa thu ở quận một
+client duyệt brief rồi nhưng budget hơi thấp
+em gửi invoice qua email cho chị rồi nhé
+mười phút nữa vào call zoom với team marketing
+anh note lại mấy idea chính cho buổi meeting sau
+tháng này em phải focus vào học skill mới
+bạn em vừa nhận offer intern ở công ty lớn
+lương tháng này có thêm tiền OT cuối tuần
+thứ bảy này đi party sinh nhật của Linh nha
+em mua được ticket concert rồi vui quá
+cái này nhìn cute ghê luôn
+trời hôm nay hot quá không muốn ra đường
+okay để em làm list những việc cần làm
+mình đang host một buổi workshop về design
+anh test thử tính năng mới chưa
+em mix nhạc cho video này mất cả đêm
+trăng hôm nay đẹp như moon trong phim vậy
+giờ em bận now chưa trả lời được
+không biết how để làm cái này luôn
+em thích style tối giản hơn là màu mè
+cảm ơn anh nhiều vì đã review giúp em
+sorry em đến trễ vì kẹt xe
+cuối cùng thì app cũng chạy được trên điện thoại
+em cần thêm data để train model này
+server sập nên web không vào được
+anh push code lên chưa để em pull về
+lỗi này chỉ xảy ra trên bản build mới
+nhớ backup dữ liệu trước khi format máy
+mạng wifi ở đây yếu quá
+em đang học tiếng Anh để thi IELTS
+mai có bài kiểm tra nên tối nay phải ôn bài
+hôm nay deadline dí quá không kịp thở
+cả team đang brainstorm ý tưởng cho campaign mới
+em thấy cái plan này khá ổn rồi đó
+mình cần thêm người làm content cho fanpage
+bài post này đạt reach cao nhất tháng
+em đặt booking khách sạn ở Đà Lạt rồi
+tụi mình check in lúc hai giờ chiều nha
+đồ ăn ở quán này ngon mà giá hơi cao
+menu có món nào chay không em
+anh ơi cho em xin password wifi
+em vừa đổi avatar mới đó
+cái meme này buồn cười quá
+nó toàn gửi sticker chứ không nói gì
+group chat lớp mình hôm nay ồn ào ghê
+tối nay ai rảnh thì vào voice chat nha
+em đang nghe playlist nhạc lofi để học bài
+bài hát này đang trend trên TikTok
+anh có Netflix không cho em share với
+phim này có phần hai rồi đó
+mình xem trailer thấy cũng hay
+nghỉ lễ năm nay mình đi trip Phú Quốc
+em book vé máy bay rồi nhưng chưa có visa
+đi du lịch nhớ mua sim data
+camera điện thoại này chụp đêm rất tốt
+em mới mua tai nghe bluetooth giá rẻ
+pin điện thoại hết nhanh quá phải sạc suốt
+cuối năm công ty có tiệc year end party
+năm nay em được thưởng bonus khá nhiều
+em xin nghỉ phép thứ sáu để về quê
+sáng nay em quên mang thẻ nên không check in được
+họp online tiện hơn nhưng dễ mất tập trung
+em gửi bản draft trước rồi sửa sau nha
+cái logo này cần chỉnh màu lại một chút
+font chữ này nhìn hơi khó đọc
+mình nên làm layout đơn giản cho dễ nhìn
+anh render lại cảnh cuối giúp em
+em đã export file xong rồi
+bản final nằm trong folder chung
+nhớ rename file theo ngày cho dễ tìm
+em không mở được file PDF này
+máy in hết mực rồi anh ơi
+em order thêm giấy cho văn phòng nhé
+
+# English with Vietnamese words
+I miss phở so much since I moved here
+we had bánh mì for lunch again
+my mom still calls me con gái every morning
+let us grab cà phê sữa đá after class
+the best part of Tết is the food
+I need to test this before the meeting now
+how do you mix these two colors
+can you host the party this weekend
+please send me the list of names
+the moon looks so big tonight
+she cut her hair really short
+my friend from Hà Nội is visiting next week
+we should try bún chả near the office
+the code works now but the test is slow
+I will review the design and send notes
+this hotel in Sài Gòn has a great view
+he always says xin chào to everyone
+just add more nước mắm to the sauce
+our flight to Đà Nẵng leaves at noon
+I bought áo dài for my sister
+
+# Plain English
+I think we should start the project next week
+the new update fixed most of the bugs
+can you send the file before lunch
+this is the best coffee I have had all year
+we need more time to finish the report
+my laptop battery dies so fast now
+how was your trip to the beach
+please check the link and tell me if it works
+the meeting moved to three in the afternoon
+I forgot my password again
+let me know when you are free to talk
+she posted a photo of her new hair
+the store has a big sale this weekend
+we watched a movie and went home
+I will mix the audio tomorrow morning
+he wants to host the next game night
+there is a long list of things to fix
+the test results look good so far
+what time does the store close
+thanks for your help with the move
+
+# Plain Vietnamese
+hôm nay trời mưa to quá
+em đi học về muộn vì kẹt xe
+mẹ nấu canh chua cá lóc rất ngon
+cuối tuần này cả nhà về quê thăm ông bà
+anh có biết đường đến bưu điện không
+tôi rất vui khi được gặp lại các bạn
+chúng ta cần làm xong việc này trước tối nay
+em sẽ gọi lại cho anh sau nhé
+bài hát này làm tôi nhớ về tuổi thơ
+năm mới chúc mọi người sức khỏe và hạnh phúc
+ngày mai em phải dậy sớm để đi làm
+quyển sách này kể về một chuyến đi dài
+con mèo nhà tôi rất thích ngủ trên ghế
+mùa thu Hà Nội có mùi hoa sữa
+giữa trưa nắng gắt nên đường vắng người
+người ta nói rằng học thầy không tày học bạn
+những ngày cuối năm thường rất bận rộn
+chiếc xe đạp cũ vẫn còn chạy tốt
+bạn ấy hát hay và nhảy cũng rất giỏi
+thuyền chở khách qua sông mỗi buổi sáng

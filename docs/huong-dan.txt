@@ -1,0 +1,149 @@
+﻿vietype 0.5.0: gõ tiếng Việt bằng Telex hoặc VNI
+
+CÀI ĐẶT
+1. Giải nén file zip. Tạo một thư mục riêng cho vietype, ví dụ Documents\vietype, và chép
+   vietype.exe vào đó. Đừng chạy thẳng từ thư mục Downloads, nơi có nhiều file tải về khác.
+2. Bấm đúp vào vietype.exe. Chữ V màu đỏ sẽ hiện ở khay hệ thống, góc dưới bên phải
+   màn hình. Nếu không thấy, bấm vào mũi tên ^ cạnh đồng hồ.
+3. Lần đầu mở, Windows có thể báo "Windows protected your PC". Bấm "More info" rồi
+   "Run anyway". Windows báo vậy với mọi app chưa có chữ ký số trả phí. Thông báo này không
+   cho biết file có an toàn hay không, nên hãy làm mục KIỂM TRA FILE trước khi chạy.
+
+Không cần cài, không cần quyền Administrator, không cần mạng.
+
+KIỂM TRA FILE
+Chỉ chạy vietype.exe khi chính người gửi xác nhận là họ gửi. Người gửi nhắn cho bạn mã
+SHA-256 của file trong một tin nhắn riêng, hoặc đọc qua điện thoại. Mở Command Prompt ở thư
+mục chứa file và chạy:
+   certutil -hashfile vietype.exe SHA256
+Nếu dãy chữ số hiện ra khác mã người gửi đưa, dù chỉ một ký tự, đừng chạy file.
+
+BẬT VÀ TẮT
+- Bấm Ctrl+Shift rồi thả ra, hoặc bấm vào biểu tượng: đổi giữa tiếng Việt (V đỏ)
+  và tiếng Anh (E xám).
+- Bấm chuột phải vào biểu tượng để chọn Telex hay VNI, kiểu đặt dấu, bật hoặc tắt
+  từng tính năng, sửa bảng gõ tắt, khởi động cùng Windows, hoặc thoát.
+
+TÍNH NĂNG
+- Tự nhận tiếng Anh và tiếng Việt (bật sẵn): bạn cứ gõ lẫn tiếng Anh và tiếng Việt, không
+  cần bấm Ctrl+Shift. Khi gõ xong một chữ (bấm dấu cách, Enter, Tab hoặc dấu câu), vietype
+  xem chữ đó thường gặp trong tiếng nào và các chữ xung quanh là tiếng gì, rồi giữ bản
+  tiếng Việt hoặc trả lại đúng phím bạn đã gõ. Ví dụ:
+    anh test thwr       ->  anh test thử
+    the best part of Teets  ->  the best part of Tết
+  Đôi khi vietype sửa luôn chữ ngay trước đó khi chữ sau làm rõ là tiếng gì. Nếu bạn bấm
+  Backspace khi đang gõ một chữ, vietype giữ nguyên chữ đó.
+  Khi chữ đang gõ không thể là tiếng Việt, vietype trả lại phím ngay, không chờ dấu cách:
+  gõ tool thì thấy "tôl" đổi thành "tool" ngay khi bấm l. Nếu bạn đã tự bỏ dấu bằng cách
+  bấm thêm một phím (toool -> tool), vietype giữ đúng chữ bạn đang thấy. Chữ viết tắt
+  như "đc", "đt" cũng được giữ nguyên.
+  Từ bản 0.4.0, vietype hiểu cả kiểu viết khi nhắn tin:
+    zaayj -> zậy    dzoo -> dzô    qas -> qá        (z, dz, q ở đầu chữ)
+    gdd -> gđ       10dd -> 10đ                     (đ trong chữ viết tắt)
+    owiii -> ơiii   lawsmmm -> lắmmm                (chữ kéo dài)
+    ruiiif -> rùiii   100cur -> 100củ               (dấu sau chữ kéo dài, số dính liền chữ)
+    khoks -> khók   cugx -> cũg    minkf -> mìnk    (k, g, nk, h ở cuối chữ)
+  Với nhóm cuối cùng, bạn thấy đúng phím đã gõ cho tới khi bấm dấu cách, rồi chữ mới đổi.
+  Muốn tắt tự nhận tiếng: bấm chuột phải vào biểu tượng và bỏ chọn "Tự nhận tiếng Anh và
+  tiếng Việt".
+- Bấm Shift hai lần để đổi chữ vừa gõ (bật sẵn): nếu vietype đoán sai, bấm nhanh Shift
+  hai lần. Chữ đang gõ, hoặc chữ vừa gõ xong ngay trước dấu cách, đổi qua lại giữa bản
+  tiếng Việt và đúng phím bạn đã gõ (hair <-> hải). Muốn tắt: bỏ chọn "Bấm Shift hai lần
+  để đổi chữ vừa gõ".
+- Nhớ bật/tắt theo từng ứng dụng (bật sẵn): vietype nhớ trạng thái bật hay tắt tiếng Việt
+  theo tên file .exe của từng chương trình (ví dụ: Code.exe, Messenger.exe) khi bạn đổi
+  bằng Ctrl+Shift hoặc bấm vào biểu tượng. Chương trình chưa từng đổi sẽ giữ trạng thái
+  hiện tại. Muốn tắt: bấm chuột phải và bỏ chọn "Nhớ bật/tắt theo từng ứng dụng".
+- Gõ tắt (bật sẵn): tự đổi chữ viết tắt thành cụm từ khi bấm dấu cách, Enter, Tab hoặc
+  một trong các dấu . , ; : ? ! (không phân biệt chữ hoa, chữ thường). Chữ viết tắt phải
+  đứng riêng: "vn" trong tuoitre.vn và "ng" trong ng@gmail.com được giữ nguyên. Mặc định
+  có sẵn:
+    ko -> không     dc -> được      vn -> Việt Nam
+    ng -> người     bn -> bạn       mn -> mọi người
+  Muốn thêm, sửa hoặc xóa: bấm chuột phải, chọn "Sửa gõ tắt...", sửa xong thì bấm "Lưu".
+  Bảng gõ tắt chứa được nhiều nhất 500 dòng. Muốn tắt: bỏ chọn "Gõ tắt".
+
+TELEX
+  s sắc   f huyền   r hỏi   x ngã   j nặng   z bỏ dấu
+  aa â    ee ê      oo ô    aw ă    ow ơ     uw hoặc w ư    dd đ
+  Ví dụ: tieengs vieetj  ->  tiếng việt
+         nguoiwf         ->  người
+
+VNI
+  1 sắc   2 huyền   3 hỏi   4 ngã   5 nặng   0 bỏ dấu
+  6 â ê ô   7 ơ ư   8 ă   9 đ
+  Ví dụ: tie6ng1 vie65t  ->  tiếng việt
+
+Gõ phím dấu hai lần thì dấu mất và chữ đó hiện ra: ass -> as, aaa -> aa.
+Có thể gõ dấu ở cuối chữ: tiesng -> tiếng sau khi gõ thêm e.
+
+MẬT KHẨU
+Trong ô mật khẩu, vietype để nguyên phím bạn gõ, kể cả khi đang bật tiếng Việt: gõ "pass"
+thì ô nhận đúng "pass". Ô mật khẩu chỉ hiện dấu chấm, nên nếu Telex đổi chữ ở đó thì bạn
+không thấy được.
+vietype nhận ra ô mật khẩu của Windows và, từ bản 0.3.9, ô mật khẩu trên trang web trong
+Chrome, Edge, Cốc Cốc, Firefox và các trình duyệt cùng loại, cùng nhiều app mới. Bản này
+đã được thử với cả bốn trình duyệt đó. Để biết ô đang gõ có phải ô mật khẩu không, vietype
+hỏi Windows một câu "có" hoặc "không". Nó không đọc chữ trong ô.
+Có chương trình không trả lời câu hỏi đó. Nếu mật khẩu vừa gõ bị báo sai, hãy bấm
+Ctrl+Shift để tắt tiếng Việt rồi gõ lại.
+Muốn tắt tính năng này: bấm chuột phải vào biểu tượng và bỏ chọn "Để nguyên phím trong ô
+mật khẩu của trình duyệt". Ô mật khẩu của Windows thì luôn được để nguyên.
+
+QUYỀN RIÊNG TƯ
+- vietype không kết nối mạng. Mã nguồn không có dòng nào gửi dữ liệu đi đâu.
+- vietype không lưu phím bạn gõ. Nó chỉ nhớ chữ đang gõ và chữ vừa gõ xong (để bạn bấm
+  Shift hai lần đổi lại), cùng một con số cho biết dòng đang gõ nghiêng về tiếng nào. Tất
+  cả nằm trong bộ nhớ và bị bỏ đi khi bạn bấm chuột, bấm phím mũi tên hoặc đổi cửa sổ.
+- Nếu gặp lỗi, vietype ghi một file báo cáo nhỏ: %LOCALAPPDATA%\vietype\crash.txt. File
+  chỉ có tên lỗi, vị trí lỗi trong mã nguồn, phiên bản vietype, phiên bản Windows và giờ xảy
+  ra lỗi. Nó không chứa phím hay chữ bạn đã gõ. Báo cáo mới ghi đè báo cáo cũ. vietype
+  không tự gửi file này đi đâu; bạn có thể mở nó bằng Notepad để xem trước khi gửi cho ai.
+- Có một trường hợp vietype không kịp ghi báo cáo: khi nó bị đóng đột ngột mà không hiện
+  thông báo nào. Lúc đó Windows tự xử lý lỗi theo cài đặt của máy và có thể giữ một bản sao
+  bộ nhớ của vietype, trong đó có thể có chữ đang gõ dở.
+- Cài đặt nằm trong registry ở HKCU\Software\vietype: các tùy chọn chung, trạng thái
+  bật/tắt theo tên file .exe (không bao giờ lưu tiêu đề cửa sổ) trong mục con Apps,
+  và bảng gõ tắt trong mục con Shortcuts. Danh sách tên file .exe vẫn còn sau khi bạn tắt
+  "Nhớ bật/tắt theo từng ứng dụng"; muốn xóa thì làm bước 3 ở mục GỠ BỎ.
+- Để biết tên file .exe, vietype đọc đường dẫn của chương trình đang mở rồi chỉ giữ lại
+  tên file. Nó không lưu đường dẫn và không đọc tiêu đề cửa sổ.
+- vietype cũng hỏi Windows chương trình đang mở chạy bằng quyền thường hay quyền
+  Administrator, để báo cho bạn khi nó không gõ được ở đó.
+- Ở ô nhập của Windows có giới hạn số ký tự, vietype hỏi ô đó ba con số: giới hạn, số ký
+  tự đang có và vị trí con trỏ. Nhờ vậy nó không xóa nhầm chữ khi ô đã đầy. Nó không đọc
+  chữ trong ô.
+
+GỠ BỎ
+1. Bấm chuột phải vào biểu tượng. Bỏ chọn "Khởi động cùng Windows" nếu đã chọn,
+   rồi bấm "Thoát".
+2. Xóa vietype.exe.
+3. Nếu muốn xóa cả cài đặt, mở Command Prompt và chạy:
+   reg delete HKCU\Software\vietype /f
+4. Nếu đã xóa vietype.exe mà quên bỏ chọn "Khởi động cùng Windows", chạy thêm:
+   reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v vietype /f
+5. Nếu vietype từng báo lỗi, xóa thêm thư mục báo cáo. Mở Command Prompt và chạy:
+   rmdir /s /q "%LOCALAPPDATA%\vietype"
+
+LƯU Ý
+- Tắt bộ gõ khác (UniKey, EVKey, bàn phím tiếng Việt của Windows) trước khi dùng,
+  nếu không chữ sẽ bị thêm dấu hai lần.
+- vietype đoán đúng khoảng 99% trong bài thử, nhưng vẫn có lúc sai, nhất là chữ tiếng Anh
+  nằm giữa câu tiếng Việt mà cũng là chữ tiếng Việt có nghĩa (hair -> hải, list -> lít,
+  now -> nơ).
+  Khi đó bấm Shift hai lần.
+- Vì vietype hiểu "zô" và "qá", một chữ tiếng Anh bắt đầu bằng z hoặc q đứng một mình ở đầu
+  dòng có thể bị đổi (zoo -> zô). Trong câu tiếng Anh, như "the zoo", chữ đó được giữ nguyên.
+  Nếu bị đổi, bấm Shift hai lần.
+- Nếu vietype báo "thiếu bảng từ" (trong thông báo lúc mở, trong dòng chữ hiện ra khi để
+  chuột lên biểu tượng, hoặc trong mục "Giới thiệu"), file vietype.exe đã hỏng. vietype vẫn
+  gõ được dấu nhưng không tự nhận được tiếng Anh. Hãy xin lại file từ người gửi và làm lại
+  mục KIỂM TRA FILE.
+- vietype không gõ được vào cửa sổ đang chạy bằng quyền Administrator, như Task
+  Manager: Windows không cho nó thấy phím bạn gõ ở đó. Lần đầu bạn mở một cửa sổ như vậy,
+  vietype hiện một thông báo. Sau đó, khi để chuột lên biểu tượng, dòng chữ hiện ra cũng
+  nói điều này. Đừng chạy vietype bằng "Run as administrator" để gõ ở đó: khi ấy một
+  chương trình thường có thể mượn vietype để gõ vào cửa sổ quản trị.
+- Đang gõ mà tiếng Việt mất dấu trong một hai giây rồi có lại: Windows vừa ngắt vietype
+  khỏi bàn phím (thường vì máy bị đứng trong giây lát) và vietype đã tự nối lại. Hãy gõ lại
+  chữ bị sai. Mục "Giới thiệu" cho biết việc này đã xảy ra bao nhiêu lần.

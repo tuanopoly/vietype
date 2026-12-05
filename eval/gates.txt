@@ -1,0 +1,30 @@
+﻿# The eval numbers of the current build, written by scripts\release-check.ps1 -AcceptGates.
+# A change here needs a reason in the commit that makes it.
+run-mixed | vi 13168 210252 147 0.070% 0.713% -
+run-mixed | vi+en 3000 54162 204 0.377% 3.700% 186 / 6000
+run-mixed | en 6000 88306 38 0.043% 29.343% -
+run-mixed | en+vi 2000 37236 150 0.403% 23.015% 47 / 4000
+run-mixed | all 24168 389956 539 0.138% 9.741% 233 / 10000
+run-public-text | first four groups together 128308 332 0.26% 484 0.38%
+run-public-text | comments: 10467, with every word right: 9962 (95.2%), plain Telex: 9826 (93.9%)
+run-public-text | first four groups together 128377 349 0.27% 484 0.38%
+run-public-text | comments: 10467, with every word right: 10015 (95.7%), plain Telex: 9890 (94.5%)
+run-public-text | first four groups together 131048 92 0.07% 315 0.24%
+run-public-text | comments: 10467, with every word right: 10353 (98.9%), plain Telex: 10152 (97.0%)
+run-public-text | first four groups together 131056 109 0.08% 315 0.24%
+run-public-text | comments: 10467, with every word right: 10349 (98.9%), plain Telex: 10158 (97.0%)
+run-public-text | first four groups together 68753 117 0.17% 17778 25.86%
+run-public-text | comments: 4827, with every word right: 4718 (97.7%), plain Telex: 376 (7.8%)
+run-eval | 157 sentences, 1317 words, 843 words where Telex changes the keys
+run-eval | 157 sentences, odd lines 5 / 406 5 / 406 5 / 406
+run-eval | 157 sentences, all lines 8 / 843 11 / 843 9 / 843
+run-eval | trap: English line, 1 word(s) before 36 / 108 5 / 108 6 / 108
+run-eval | trap: English line, 2 word(s) before 36 / 108 0 / 108 0 / 108
+run-eval | trap: English line, 3 word(s) before 54 / 162 0 / 162 0 / 162
+run-eval | trap: English line, 3 words before, 1 after 24 / 162 0 / 162 0 / 162
+run-eval | trap: Vietnamese line, 1 word(s) before 17 / 108 4 / 108 4 / 108
+run-eval | trap: Vietnamese line, 2 word(s) before 16 / 108 2 / 108 0 / 108
+run-eval | trap: Vietnamese line, 3 word(s) before 24 / 162 3 / 162 0 / 162
+run-eval | trap: Vietnamese line, 3 words before, 1 after 9 / 162 3 / 162 0 / 162
+run-eval | P, the app's Composer: 9 wrong of 843 decisions (98.9%)
+run-tune | insVi 0.02 insEn 0.2 decay 0.9 cap 4 viFloor 3.25 chatFloor 1.5 prior 0.5 abbrEn 3 neutral 1 split 2 chatPenalty 1.5 chat 681/256685 (0.265%) sms 117/68753 (0.170%) lines 9/843 en traps 12/1090 vi traps 10/1090 score 1.705

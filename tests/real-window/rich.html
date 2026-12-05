@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>vietype-rich|loading</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 24px; }
+  textarea, #r { font: inherit; display: block; margin: 8px 0 16px; width: 30em; min-height: 4em; }
+  #r { border: 1px solid #888; padding: 4px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<p>Test page for vietype. RealWindowTest.cs opens it, types into the two boxes and reads the
+window title. Nothing leaves this page.</p>
+<label for="a">Box with several lines</label>
+<textarea id="a" autocomplete="off" spellcheck="false"></textarea>
+<label id="rl">Box that a page edits itself, the kind a chat page has</label>
+<div id="r" contenteditable="true" role="textbox" aria-labelledby="rl" spellcheck="false"></div>
+<script>
+  // The window title carries the state to the test: which box has the focus and what each
+  // holds. A space shows as "_" and a new line as "~". A browser may keep a space at the end
+  // of a line as U+00A0, which is a space to the reader.
+  const a = document.getElementById('a'), r = document.getElementById('r');
+  const boxes = [a, r];
+  const u = s => s.replace(/\u00a0/g, ' ').replace(/\r?\n/g, '~').replace(/ /g, '_');
+  function show() {
+    const f = document.activeElement;
+    document.title = 'vietype-rich|' + (f === a ? 'a' : f === r ? 'r' : '-') + '|' + u(a.value) + '|' + u(r.innerText) + '|';
+  }
+  for (const el of boxes) for (const ev of ['input', 'focus', 'blur']) el.addEventListener(ev, show);
+  addEventListener('keydown', e => {
+    // F9 moves the focus to the other box. F2 empties the box with the focus.
+    if (e.key === 'F9') { boxes[(boxes.indexOf(document.activeElement) + 1) % 2].focus(); e.preventDefault(); }
+    if (e.key === 'F2') {
+      if (document.activeElement === a) a.value = '';
+      if (document.activeElement === r) r.textContent = '';
+      show(); e.preventDefault();
+    }
+  });
+  a.focus(); show();
+</script>
+</body>
+</html>
