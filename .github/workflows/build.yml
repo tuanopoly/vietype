@@ -1,0 +1,41 @@
+# Builds vietype.exe on a clean Windows machine and runs the unit tests (roadmap U5).
+# Every release file is meant to come from this workflow, so that SignPath can sign a build that
+# results from the source in this repository. The SignPath step comes after the project is
+# approved.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with the C# compiler of .NET Framework 4.8
+        shell: cmd
+        run: build.cmd
+
+      - name: Unit tests
+        shell: cmd
+        run: test.cmd
+
+      - name: Hashes
+        shell: pwsh
+        run: Get-FileHash build\vietype.exe -Algorithm SHA256 | Format-List Hash, Path
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vietype-${{ github.sha }}
+          path: |
+            build/vietype.exe
+            docs/huong-dan.txt
+          if-no-files-found: error

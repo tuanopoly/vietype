@@ -116,6 +116,20 @@ list of decisions, which stay private.
 The language tests are in `eval/`. `eval/m1/` holds the mixed Tatoeba set. Its locked half is
 scored once per release with `eval\run-locked.cmd`, and the tuning code never reads it.
 
+## Code signing policy
+
+Release files are not signed yet. The plan is to sign them through SignPath Foundation's free
+programme for open-source projects. Once SignPath approves the project, this section will carry
+their wording: "Free code signing provided by SignPath.io, certificate by SignPath Foundation."
+
+- Every release file comes from the GitHub Actions build of this repository
+  (`.github/workflows/build.yml`), which builds `vietype.exe` from the source and runs the unit
+  tests.
+- Committer, reviewer and approver: [tuanopoly](https://github.com/tuanopoly). A change from
+  anyone else is reviewed before it is merged, and each signing is approved by hand.
+- Privacy: the app sends nothing over the network. The "Privacy" section above lists everything
+  it reads and writes.
+
 ## Licence
 
 The code is under the MIT licence (`LICENSE`). The word tables inside the `.exe` come from wordfreq
