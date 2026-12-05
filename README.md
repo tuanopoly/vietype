@@ -20,7 +20,7 @@ guide in Vietnamese.
 3. Double-click `vietype.exe`. The `.exe` has no code signature yet, so Windows SmartScreen says
    "Windows protected your PC". Click "More info", then "Run anyway". On a PC with Smart App
    Control on, Windows blocks the app with no way to run it. A free signature from SignPath
-   Foundation is applied for.
+   Foundation is planned.
 
 A `V` icon appears in the tray. Ctrl+Shift, pressed and released alone, turns Vietnamese on and
 off. So does a left click on the icon. Right-click it for the menu: Telex or VNI, the old or new
