@@ -1165,6 +1165,8 @@ static class EngineTests
         KnownLimitTests.Run(ref passed, ref failed);
         HookWatchTests.Run(ref passed, ref failed);
         CrashReportTests.Run(ref passed, ref failed);
+        UpdateCheckTests.Run(ref passed, ref failed);
+        UsageTests.Run(ref passed, ref failed);
         // "deep" runs the property tests on far more input. It takes minutes.
         bool deep = args.Length > 0 && args[0] == "deep";
         PropertyTests.Run(ref passed, ref failed, deep);

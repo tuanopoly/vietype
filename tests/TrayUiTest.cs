@@ -15,6 +15,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 static class TrayUiTest
@@ -31,10 +32,121 @@ static class TrayUiTest
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+    [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr owner);
+    [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll")] static extern bool EmptyClipboard();
+    [DllImport("user32.dll")] static extern int CountClipboardFormats();
+    [DllImport("user32.dll")] static extern uint EnumClipboardFormats(uint format);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClipboardFormatName(uint format, StringBuilder name, int size);
+
+    // Formats that programs add beside copied text and that hold no other content: the OLE
+    // wrapper of the same text, and markers for Windows Information Protection and the
+    // clipboard history. Putting back the text alone loses nothing the user can paste.
+    static readonly string[] TextWrapperFormats = {
+        "DataObject", "Ole Private Data", "EnterpriseDataProtectionId", "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard", "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore" };
+
+    static bool IsTextWrapper(uint format)
+    {
+        if (format < 0xC000) return false;
+        var name = new StringBuilder(256);
+        return GetClipboardFormatName(format, name, name.Capacity) > 0 &&
+            Array.IndexOf(TextWrapperFormats, name.ToString()) >= 0;
+    }
+    [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+    [DllImport("user32.dll")] static extern IntPtr SetClipboardData(uint format, IntPtr mem);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr mem);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr mem);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr mem);
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int l, t, r, b; }
 
     const uint WM_CLOSE = 0x10, WM_KEYDOWN = 0x100, WM_APP_TRAY = 0x8001, WM_RBUTTONUP = 0x205;
-    const int VK_UP = 0x26, VK_RETURN = 0x0D;
+    const uint TDM_CLICK_BUTTON = 0x0466;
+    const uint CF_TEXT = 1, CF_OEMTEXT = 7, CF_UNICODETEXT = 13, CF_LOCALE = 16, GMEM_MOVEABLE = 0x0002;
+    const int VK_UP = 0x26, VK_RETURN = 0x0D, AboutCopy = 101;
+
+    static readonly Regex[] UsageForms =
+    {
+        new Regex(@"^vietype \d{1,3}\.\d{1,3}\.\d{1,3}, số liệu sử dụng$"),
+        new Regex(@"^Chỉ là số đếm: không có phím, không có chữ, không có tên chương trình\.$"),
+        new Regex(@"^Chưa có số liệu\.$"),
+        new Regex(@"^ngày, bản, số chữ, Shift hai lần, Ctrl\+Shift, tự trả phím$"),
+        new Regex(@"^\d{4}-\d{2}-\d{2}, \d{1,3}\.\d{1,3}\.\d{1,3}, \d{1,8}, \d{1,8}, \d{1,8}, \d{1,8}$"),
+        new Regex(@"^Tổng \d{1,2} ngày: \d+ chữ, \d+ lần Shift hai lần, \d+ lần Ctrl\+Shift, \d+ lần tự trả phím\.$"),
+        new Regex(@"^Shift hai lần trên 100 chữ: \d+\.\d{2}$")
+    };
+
+    static bool TryOpenClipboard()
+    {
+        for (int i = 0; i < 10; i++)
+        {
+            if (OpenClipboard(IntPtr.Zero)) return true;
+            Thread.Sleep(20);
+        }
+        return false;
+    }
+
+    static bool TryReadPlainClipboard(out bool hadText, out string text)
+    {
+        hadText = false;
+        text = null;
+        if (!TryOpenClipboard()) return false;
+        try
+        {
+            int count = CountClipboardFormats();
+            if (count == 0) return true;
+            uint fmt = 0;
+            while ((fmt = EnumClipboardFormats(fmt)) != 0)
+            {
+                if (fmt != CF_TEXT && fmt != CF_OEMTEXT && fmt != CF_UNICODETEXT && fmt != CF_LOCALE && !IsTextWrapper(fmt))
+                    return false;
+            }
+            if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return false;
+            IntPtr h = GetClipboardData(CF_UNICODETEXT);
+            if (h == IntPtr.Zero) return false;
+            IntPtr p = GlobalLock(h);
+            if (p == IntPtr.Zero) return false;
+            try { text = Marshal.PtrToStringUni(p); hadText = true; }
+            finally { GlobalUnlock(h); }
+            return true;
+        }
+        finally { CloseClipboard(); }
+    }
+
+    static void RestoreClipboard(bool hadText, string text)
+    {
+        if (!TryOpenClipboard()) return;
+        try
+        {
+            EmptyClipboard();
+            if (!hadText || text == null) return;
+            IntPtr mem = GlobalAlloc(GMEM_MOVEABLE, new UIntPtr((uint)((text.Length + 1) * 2)));
+            if (mem == IntPtr.Zero) return;
+            IntPtr p = GlobalLock(mem);
+            if (p == IntPtr.Zero) { GlobalFree(mem); return; }
+            Marshal.Copy(text.ToCharArray(), 0, p, text.Length);
+            Marshal.WriteInt16(p, text.Length * 2, 0);
+            GlobalUnlock(mem);
+            if (SetClipboardData(CF_UNICODETEXT, mem) == IntPtr.Zero) GlobalFree(mem);
+        }
+        finally { CloseClipboard(); }
+    }
+
+    static bool UsageSummaryValid(string text)
+    {
+        if (string.IsNullOrEmpty(text) || !text.StartsWith("vietype 0.6.0, số liệu sử dụng")) return false;
+        if (!text.EndsWith("\r\n")) return false;
+        string[] lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
+        for (int i = 0; i < lines.Length - 1; i++)
+        {
+            bool ok = false;
+            foreach (Regex r in UsageForms) if (r.IsMatch(lines[i])) { ok = true; break; }
+            if (!ok) return false;
+        }
+        return lines[lines.Length - 1].Length == 0;
+    }
 
     static int failures;
     static string outDir;
@@ -228,18 +340,65 @@ static class TrayUiTest
             {
                 Thread.Sleep(400);
                 Check(Shot(about, "about"), "picture of \"Giới thiệu\"");
+                Console.WriteLine("     private memory with \"Giới thiệu\" open: {0:F2} MB", PrivateMB(app));
                 PostMessage(about, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                 Check(WaitGone(about, 3000), "\"Giới thiệu\" closes");
+                Thread.Sleep(1500);
+                Console.WriteLine("     private memory after \"Giới thiệu\" closed: {0:F2} MB", PrivateMB(app));
             }
             else if (menu != IntPtr.Zero) PostMessage(tray, 0x1F, IntPtr.Zero, IntPtr.Zero); // WM_CANCELMODE
 
-            // Sửa gõ tắt...: fourth item from the bottom
+            // Chép số liệu: only when the clipboard is empty or holds plain text
+            bool savedHadText;
+            string savedClip;
+            if (!TryReadPlainClipboard(out savedHadText, out savedClip))
+            {
+                Console.WriteLine("skip clipboard holds something other than plain text; skipping \"Chép số liệu\"");
+            }
+            else
+            {
+                try
+                {
+                    Thread.Sleep(300);
+                    OpenMenu(tray);
+                    menu = WaitFor(app.Id, "#32768", null, true, 3000);
+                    Check(menu != IntPtr.Zero, "the menu opens for \"Chép số liệu\"");
+                    Thread.Sleep(200);
+                    Choose(tray, 2);
+                    about = WaitFor(app.Id, "#32770", "Giới thiệu vietype", true, 3000);
+                    Check(about != IntPtr.Zero, "\"Giới thiệu\" opens a second time");
+                    if (about != IntPtr.Zero)
+                    {
+                        Thread.Sleep(300);
+                        PostMessage(about, TDM_CLICK_BUTTON, new IntPtr(AboutCopy), IntPtr.Zero);
+                        IntPtr copiedBox = WaitFor(app.Id, "#32770", "vietype", true, 3000);
+                        Check(copiedBox != IntPtr.Zero, "\"Chép số liệu\" shows its message");
+                        if (copiedBox != IntPtr.Zero)
+                        {
+                            Thread.Sleep(400);
+                            Check(Shot(copiedBox, "copied"), "picture of the \"Chép số liệu\" message");
+                            PostMessage(copiedBox, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                            Check(WaitGone(copiedBox, 3000), "the \"Chép số liệu\" message closes");
+                        }
+                        bool gotText;
+                        string clipText;
+                        bool readOk = TryReadPlainClipboard(out gotText, out clipText);
+                        Check(readOk && gotText && UsageSummaryValid(clipText), "clipboard holds a valid usage summary");
+                    }
+                }
+                finally
+                {
+                    RestoreClipboard(savedHadText, savedClip);
+                }
+            }
+
+            // Sửa gõ tắt...: fifth item from the bottom (3 and 4 toggle settings, never choose them)
             Thread.Sleep(300);
             OpenMenu(tray);
             menu = WaitFor(app.Id, "#32768", null, true, 3000);
-            Check(menu != IntPtr.Zero, "the menu opens a second time");
+            Check(menu != IntPtr.Zero, "the menu opens a third time");
             Thread.Sleep(200);
-            Choose(tray, 4);
+            Choose(tray, 5);
             IntPtr editor = IntPtr.Zero;
             var sw = Stopwatch.StartNew();
             while (editor == IntPtr.Zero && sw.ElapsedMilliseconds < 8000)

@@ -896,8 +896,9 @@ namespace Vietype
         public const uint WM_GETTEXTLENGTH = 0x000E, EM_GETSEL = 0x00B0, EM_GETLIMITTEXT = 0x00D5, SMTO_ABORTIFHUNG = 0x0002;
         public const uint WM_CHAR = 0x0102;
         public const int SM_CXSMICON = 49;
-        public const uint WM_DESTROY = 0x0002, WM_CLOSE = 0x0010, WM_TIMER = 0x0113;
+        public const uint WM_DESTROY = 0x0002, WM_CLOSE = 0x0010, WM_ENDSESSION = 0x0016, WM_TIMER = 0x0113;
         public const uint WM_NULL = 0x0000, WM_CONTEXTMENU = 0x007B, WM_LBUTTONUP = 0x0202, WM_LBUTTONDBLCLK = 0x0203, WM_RBUTTONUP = 0x0205;
+        public const uint NIN_BALLOONUSERCLICK = 0x0405;
         public const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
         public const uint NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4, NIF_INFO = 0x10, NIIF_INFO = 0x1;
         public const uint MF_STRING = 0x0000, MF_GRAYED = 0x0001, MF_CHECKED = 0x0008, MF_SEPARATOR = 0x0800;
@@ -905,6 +906,8 @@ namespace Vietype
         public const uint MB_OK = 0x00000000, MB_ICONERROR = 0x00000010, MB_ICONINFORMATION = 0x00000040;
         public const uint MB_YESNO = 0x00000004, MB_TOPMOST = 0x00040000;
         public const int IDYES = 6;
+        public const uint CF_UNICODETEXT = 13, GMEM_MOVEABLE = 0x0002;
+        public const int TDF_ALLOW_DIALOG_CANCELLATION = 0x0008, IDCANCEL = 2;
 
         public delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
         public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
@@ -975,6 +978,35 @@ namespace Vietype
             public int cbSize, flags;
             public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
             public RECT rcCaret;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1, CharSet = CharSet.Unicode)]
+        public struct TASKDIALOGCONFIG
+        {
+            public uint cbSize;
+            public IntPtr hwndParent;
+            public IntPtr hInstance;
+            public int dwFlags;
+            public int dwCommonButtons;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pszWindowTitle;
+            public IntPtr hMainIcon;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pszMainInstruction;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pszContent;
+            public uint cButtons;
+            public IntPtr pButtons;
+            public int nDefaultButton;
+            public uint cRadioButtons;
+            public IntPtr pRadioButtons;
+            public int nDefaultRadioButton;
+            public IntPtr pszVerificationText;
+            public IntPtr pszExpandedInformation;
+            public IntPtr pszExpandedControlText;
+            public IntPtr pszCollapsedControlText;
+            public IntPtr hFooterIcon;
+            public IntPtr pszFooter;
+            public IntPtr pfCallback;
+            public IntPtr lpCallbackData;
+            public uint cxWidth;
         }
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -1092,5 +1124,15 @@ namespace Vietype
         public static extern int MessageBox(IntPtr hWnd, string text, string caption, uint type);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         public static extern bool Shell_NotifyIcon(uint dwMessage, ref NOTIFYICONDATA lpData);
+        [DllImport("comctl32.dll", CharSet = CharSet.Unicode)]
+        public static extern int TaskDialogIndirect(ref TASKDIALOGCONFIG config, out int button, IntPtr radio, IntPtr verify);
+        [DllImport("user32.dll")] public static extern bool OpenClipboard(IntPtr owner);
+        [DllImport("user32.dll")] public static extern bool EmptyClipboard();
+        [DllImport("user32.dll")] public static extern IntPtr SetClipboardData(uint format, IntPtr mem);
+        [DllImport("user32.dll")] public static extern bool CloseClipboard();
+        [DllImport("kernel32.dll")] public static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+        [DllImport("kernel32.dll")] public static extern IntPtr GlobalLock(IntPtr mem);
+        [DllImport("kernel32.dll")] public static extern bool GlobalUnlock(IntPtr mem);
+        [DllImport("kernel32.dll")] public static extern IntPtr GlobalFree(IntPtr mem);
     }
 }

@@ -17,20 +17,21 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("vietype")]
 [assembly: System.Reflection.AssemblyProduct("vietype")]
 [assembly: System.Reflection.AssemblyDescription("Gõ tiếng Việt Telex và VNI")]
-[assembly: System.Reflection.AssemblyVersion("0.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.6.0.0")]
 
 namespace Vietype
 {
     static class Program
     {
-        public const string Version = "0.5.0";
+        public const string Version = "0.6.0";
 
         // "--crash-test <kind>" makes the app fail on purpose, for tests\live.ps1 crash. See
         // TrayApp.CrashTest.
         [STAThread]
         static void Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == UpdateCheck.ChildSwitch) { Environment.Exit(UpdateCheck.Child()); return; }
             Crash.Install();
             string crashTest = args.Length == 2 && args[0] == "--crash-test" ? args[1] : null;
             bool first;
@@ -96,7 +97,7 @@ namespace Vietype
         const string SmallText = "vietype gặp một lỗi nhưng vẫn đang chạy.";
         const string ReportText = "\n\nBáo cáo lỗi đã được ghi vào file:\n{0}\n\n" +
             "File này chỉ có tên lỗi, vị trí lỗi trong mã nguồn, phiên bản vietype và phiên bản Windows. " +
-            "Nó không chứa phím hay chữ bạn đã gõ. Nếu được, hãy gửi file này cho người đã đưa bạn vietype.";
+            "Nó không chứa phím hay chữ bạn đã gõ. Nếu được, hãy dán nội dung file này vào một báo cáo lỗi ở github.com/tuanopoly/vietype/issues.";
         const string NoReportText = "\n\nvietype không ghi được file báo cáo lỗi.";
         const string AskText = "\n\nMở lại vietype ngay bây giờ?";
 
@@ -170,6 +171,7 @@ namespace Vietype
         const string SettingsKey = @"Software\vietype";
         const string AppsKey = @"Software\vietype\Apps";
         const string ShortcutsKey = @"Software\vietype\Shortcuts";
+        const string UsageKey = @"Software\vietype\Usage";
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string WindowClassName = "VietypeTrayMessageWindow";
 
@@ -180,6 +182,7 @@ namespace Vietype
         // old hook gone. The answer is two counts and nothing else.
         const uint WM_APP_HOOKS = 0x8004;
         const uint WM_APP_ERROR = 0x8005;
+        const uint WM_APP_UPDATE = 0x8006;   // the update check ended; lParam is its exit code
         const uint TrayIconId = 1;
         const uint TrayRetryTimer = 1;
         const uint HookTimer = 2;
@@ -187,7 +190,7 @@ namespace Vietype
         const uint CrashTestMs = 10500;
         const int TrayRetryMs = 2000, TrayRetryMax = 30;
         const string TablesWarning = "Không đọc được bảng từ trong vietype.exe, nên vietype không tự nhận " +
-            "được tiếng Anh. File có thể đã hỏng: hãy xin lại file từ người gửi.";
+            "được tiếng Anh. File đã hỏng: hãy tải lại vietype từ GitHub.";
         // Shown once, the first time a window that hides its keys comes to the front. Windows 11
         // shows four lines of a text, about 130 characters, and cuts the rest.
         const string HookNoticeTitle = "vietype không nhận được phím";
@@ -196,11 +199,22 @@ namespace Vietype
         const string AdminNoticeTitle = "vietype không gõ được ở cửa sổ này";
         const string AdminNoticeText = "Cửa sổ này chạy bằng quyền cao hơn (Administrator), nên Windows " +
             "không cho vietype gõ ở đó. Thông báo này chỉ hiện một lần.";
+        const string UpdateNoticeTitle = "vietype sẽ tự kiểm tra bản mới";
+        const string UpdateNoticeText = "Từ mai, mỗi ngày một lần, vietype hỏi GitHub xem có bản mới chưa, " +
+            "không gửi gì khác. Tắt ở menu chuột phải: \"Tự kiểm tra bản mới\".";
+        const string UpdateNewTitle = "Có bản vietype mới: {0}";
+        const string UpdateNewText = "Bạn đang dùng bản {0}. Bấm vào thông báo này để mở trang tải về " +
+            "trên GitHub. vietype không tự tải hay tự cài gì.";
+        const string UpdateTip = " (có bản mới {0})";
+        const string CopiedText = "Đã chép số liệu sử dụng vào bảng tạm. Đây là toàn bộ những gì đã chép:\n\n{0}\n" +
+            "Muốn gửi, hãy dán (Ctrl+V) vào tin nhắn cho người làm vietype hoặc vào một issue ở github.com/tuanopoly/vietype/issues.";
+        const string CopyFailedText = "Không chép được vào bảng tạm. Hãy thử lại.";
         const int IntegrityBufferBytes = 256;
 
         const uint CmdOn = 1, CmdTelex = 2, CmdVni = 3, CmdNewStyle = 4, CmdAutoDetect = 5;
         const uint CmdFlip = 6, CmdPerApp = 7, CmdPassword = 8, CmdShortcuts = 9, CmdEditShortcuts = 10;
-        const uint CmdStartup = 11, CmdAbout = 12, CmdExit = 13;
+        const uint CmdStartup = 11, CmdAbout = 12, CmdExit = 13, CmdUpdate = 14;
+        const int AboutCopy = 101, AboutOpen = 102;
 
         readonly KeyboardHook hook;
         readonly AppStateTracker appMemory = new AppStateTracker();
@@ -233,6 +247,21 @@ namespace Vietype
         bool keysHidden;                               // the window in front belongs to a process above this one
         bool adminNoticeShown;                         // the one-time notification about such a window was shown
         readonly string crashTest;                     // the kind of error to make on purpose, or null
+        bool updateOn = true;                // "Tự kiểm tra bản mới"
+        bool updateNoticeShown;              // the one-time notice was shown
+        long updateLast;                     // UTC ticks of the last attempt or of the notice, 0 for none
+        bool updateAsked;                    // a check has ended at least once
+        int updateResult;                    // its exit code, 0 for no answer
+        int updateTold;                      // the version code announced last
+        bool updateBusy;                     // a check is out
+        bool updateBalloon;                  // the notification on screen is the new-version one
+        int settled;                         // ticks since the start or the last late tick
+        volatile Process updateChild;        // the second process while it runs
+        readonly Usage usage = new Usage();
+        bool usageLoaded;
+        int usageTicks;
+        int toggles;                                    // Ctrl+Shift switches since the start
+        int seenWords, seenFlips, seenRestores, seenToggles;
 
         public TrayApp(string crashTest)
         {
@@ -422,6 +451,12 @@ namespace Vietype
             }
             if (msg == WM_APP_HOOKS)
                 return new IntPtr((hook.Reinstalls & 0x7FFF) | (hook.Removed & 0x7FFF) << 16);
+            if (msg == Native.WM_ENDSESSION && wParam != IntPtr.Zero)
+            {
+                try { FlushUsage(false); }
+                catch (Exception) { }
+                return IntPtr.Zero;
+            }
             int timer = msg == Native.WM_TIMER ? wParam.ToInt32() : 0;
             if (timer == CrashTestTimer)
             {
@@ -433,7 +468,7 @@ namespace Vietype
                 }
             }
             bool own = msg == WM_APP_TOGGLE || msg == WM_APP_TRAY || msg == WM_APP_TABLES || msg == WM_APP_ERROR ||
-                timer == TrayRetryTimer || timer == HookTimer || timer == CrashTestTimer ||
+                msg == WM_APP_UPDATE || timer == TrayRetryTimer || timer == HookTimer || timer == CrashTestTimer ||
                 (wmTaskbarCreated != 0 && msg == wmTaskbarCreated);
             if (!own) return Native.DefWindowProc(hWnd, msg, wParam, lParam);
             // Windows calls this method, and an error must not travel back into Windows.
@@ -456,6 +491,7 @@ namespace Vietype
                         else Toggle(false);
                     }
                     else if (ev == Native.WM_RBUTTONUP || ev == Native.WM_CONTEXTMENU) ShowContextMenu();
+                    else if (ev == Native.NIN_BALLOONUSERCLICK && updateBalloon) { updateBalloon = false; OpenReleases(); }
                 }
                 else if (msg == WM_APP_TABLES)
                 {
@@ -466,13 +502,21 @@ namespace Vietype
                     if (lParam != IntPtr.Zero) Crash.Small(hook.HookError, CrashReport.InHook);
                     else Crash.ShowSmall(wParam != IntPtr.Zero);
                 }
+                else if (msg == WM_APP_UPDATE)
+                {
+                    updateBusy = false;
+                    if (updateOn) UpdateAnswer(unchecked((int)lParam.ToInt64()));
+                }
                 else if (timer == HookTimer)
                 {
                     // Once a second: are the hooks still there (roadmap R1)?
                     bool was = hook.Broken;
-                    hook.Check();
+                    int why = hook.Check();
                     if (hook.Broken && !was) AddOrUpdateTray(true, HookNoticeTitle, HookNoticeText);
                     else if (was && !hook.Broken) Refresh();
+                    settled = why == HookWatch.Stalled ? 0 : Math.Min(settled + 1, UpdateCheck.SettleTicks);
+                    UpdateTick();
+                    if (++usageTicks >= Usage.FlushTicks) { usageTicks = 0; FlushUsage(false); }
                 }
                 else if (timer == CrashTestTimer)
                 {
@@ -519,6 +563,7 @@ namespace Vietype
                     false, !elevated);
                 Native.AppendMenu(menu, Native.MF_SEPARATOR, UIntPtr.Zero, null);
                 AddItem(menu, CmdStartup, "Khởi động cùng Windows", startupChecked, true);
+                AddItem(menu, CmdUpdate, "Tự kiểm tra bản mới", updateOn, true);
                 Native.AppendMenu(menu, Native.MF_SEPARATOR, UIntPtr.Zero, null);
                 AddItem(menu, CmdAbout, "Giới thiệu", false, true);
                 AddItem(menu, CmdExit, "Thoát", false, true);
@@ -589,6 +634,12 @@ namespace Vietype
                     break;
                 case CmdEditShortcuts: EditShortcuts(); break;
                 case CmdStartup: SetStartup(!startupChecked); break;
+                case CmdUpdate:
+                    updateOn = !updateOn;
+                    if (!updateOn) StopUpdateCheck();
+                    SaveUpdate();
+                    Refresh();
+                    break;
                 case CmdAbout: ShowAbout(); break;
                 case CmdExit: Native.PostQuitMessage(0); break;
             }
@@ -721,6 +772,7 @@ namespace Vietype
 
         void Toggle(bool fromHook)
         {
+            if (fromHook) toggles++;
             if (fromHook)
             {
                 string fgApp = GetRealAppExe(Native.GetForegroundWindow());
@@ -767,6 +819,7 @@ namespace Vietype
         void AddOrUpdateTray(bool showBalloon, string balloonTitle, string balloonText)
         {
             if (hwnd == IntPtr.Zero) return;
+            if (showBalloon) updateBalloon = false;
             var nid = new Native.NOTIFYICONDATA
             {
                 cbSize = Marshal.SizeOf(typeof(Native.NOTIFYICONDATA)),
@@ -778,7 +831,8 @@ namespace Vietype
                     : !hook.Enabled ? "vietype: tắt (tiếng Anh)"
                     : keysHidden ? "vietype: không gõ được ở cửa sổ quyền Administrator"
                     : "vietype: tiếng Việt, " + (hook.Method == InputMethod.Telex ? "Telex" : "VNI"))
-                    + (tablesFailed ? " (thiếu bảng từ)" : ""),
+                    + (tablesFailed ? " (thiếu bảng từ)" : "")
+                    + (updateOn && UpdateCheck.Newer(updateResult, UpdateCheck.ParseVersion(Program.Version)) ? string.Format(UpdateTip, UpdateCheck.Text(updateResult)) : ""),
                 uFlags = Native.NIF_MESSAGE | Native.NIF_ICON | Native.NIF_TIP
             };
             if (showBalloon)
@@ -932,17 +986,202 @@ namespace Vietype
             return n > 0 ? sb.ToString(0, (int)n) : typeof(TrayApp).Assembly.Location;
         }
 
-        void ShowAbout()
+        void UpdateTick()
         {
-            Native.MessageBox(IntPtr.Zero,
-                "vietype " + Program.Version + "\n\n" +
-                (tablesFailed ? "Lưu ý: " + TablesWarning + "\n\n" : "") +
+            if (hook.Broken) return;
+            long now = DateTime.UtcNow.Ticks;
+            int next = UpdateCheck.Next(updateOn, updateNoticeShown, updateBusy, settled, now, updateLast);
+            if (next == UpdateCheck.Wait) return;
+            updateLast = now;
+            if (next == UpdateCheck.Reset)
+            {
+                SaveUpdate();
+                return;
+            }
+            if (next == UpdateCheck.Notice)
+            {
+                updateNoticeShown = true;
+                SaveUpdate();
+                AddOrUpdateTray(true, UpdateNoticeTitle, UpdateNoticeText);
+                return;
+            }
+            SaveUpdate();
+            StartUpdateCheck();
+        }
+
+        void StartUpdateCheck()
+        {
+            updateBusy = true;
+            IntPtr w = hwnd;
+            var t = new Thread((ThreadStart)delegate
+            {
+                int code = UpdateCheck.NoAnswer;
+                try
+                {
+                    using (Process child = Process.Start(new ProcessStartInfo(ownExePath, UpdateCheck.ChildSwitch) { UseShellExecute = false, CreateNoWindow = true }))
+                    {
+                        updateChild = child;
+                        if (child.WaitForExit(UpdateCheck.WaitMs)) code = child.ExitCode;
+                        else child.Kill();
+                    }
+                }
+                catch (Exception) { }
+                updateChild = null;
+                Native.PostMessage(w, WM_APP_UPDATE, IntPtr.Zero, new IntPtr(code));
+            });
+            t.IsBackground = true;
+            t.Name = "vietype update check";
+            t.Start();
+        }
+
+        void StopUpdateCheck()
+        {
+            Process child = updateChild;
+            if (child == null) return;
+            try { child.Kill(); }
+            catch (Exception) { }
+        }
+
+        void UpdateAnswer(int code)
+        {
+            updateAsked = true;
+            updateResult = UpdateCheck.IsVersion(code) ? code : UpdateCheck.NoAnswer;
+            bool tell = UpdateCheck.Tell(updateResult, UpdateCheck.ParseVersion(Program.Version), updateTold);
+            if (tell) updateTold = updateResult;
+            SaveUpdate();
+            if (!tell) { Refresh(); return; }
+            AddOrUpdateTray(true, string.Format(UpdateNewTitle, UpdateCheck.Text(updateResult)),
+                string.Format(UpdateNewText, Program.Version));
+            updateBalloon = true;
+        }
+
+        void SaveUpdate()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(SettingsKey))
+                {
+                    k.SetValue("UpdateCheck", updateOn ? 1 : 0, RegistryValueKind.DWord);
+                    if (updateNoticeShown) k.SetValue("UpdateNotice", 1, RegistryValueKind.DWord);
+                    if (updateLast > 0) k.SetValue("UpdateLast", updateLast, RegistryValueKind.QWord);
+                    if (updateAsked) k.SetValue("UpdateResult", updateResult, RegistryValueKind.DWord);
+                    if (updateTold != 0) k.SetValue("UpdateTold", updateTold, RegistryValueKind.DWord);
+                }
+            }
+            catch (Exception) { } // as SaveSettings: the times then live in memory for this run
+        }
+
+        static void OpenReleases()
+        {
+            var t = new Thread((ThreadStart)delegate
+            {
+                try
+                {
+                    using (Process.Start(new ProcessStartInfo(UpdateCheck.ReleasesUrl) { UseShellExecute = true })) { }
+                }
+                catch (Exception) { }
+            });
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+        }
+
+        void LoadUsage()
+        {
+            if (usageLoaded) return;
+            usageLoaded = true;
+            try
+            {
+                bool tooMany = false;
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(UsageKey, true))
+                {
+                    if (k == null) return;
+                    tooMany = k.ValueCount > Usage.MaxValues;
+                    if (!tooMany)
+                        foreach (string name in k.GetValueNames())
+                            if (k.GetValueKind(name) != RegistryValueKind.String ||
+                                !usage.Load(name, k.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string))
+                                k.DeleteValue(name, false);
+                }
+                if (tooMany) Registry.CurrentUser.DeleteSubKeyTree(UsageKey, false);
+            }
+            catch (Exception) { }
+        }
+
+        void FlushUsage(bool always)
+        {
+            Composer c = hook.Composer;
+            int words = unchecked(c.WordsEnded - seenWords), flips = unchecked(c.Flips - seenFlips);
+            int restores = unchecked(c.Restores - seenRestores), switches = unchecked(toggles - seenToggles);
+            bool changed = words != 0 || flips != 0 || restores != 0 || switches != 0;
+            if (!changed && !always) return;
+            seenWords = c.WordsEnded; seenFlips = c.Flips; seenRestores = c.Restores; seenToggles = toggles;
+            LoadUsage();
+            DateTime today = DateTime.Now.Date;
+            if (changed) usage.Add(today, Program.Version, words, flips, switches, restores);
+            List<string> gone = usage.Expire(today);
+            string row = changed ? usage.Row(today) : null;
+            if (row == null && gone.Count == 0) return;
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(UsageKey))
+                {
+                    if (row != null) k.SetValue(Usage.Name(today), row, RegistryValueKind.String);
+                    foreach (string name in gone) k.DeleteValue(name, false);
+                }
+            }
+            catch (Exception) { } // the counts are a convenience; typing still works
+        }
+
+        static bool CopyText(IntPtr owner, string text)
+        {
+            IntPtr mem = Native.GlobalAlloc(Native.GMEM_MOVEABLE, new UIntPtr((uint)((text.Length + 1) * 2)));
+            if (mem == IntPtr.Zero) return false;
+            IntPtr p = Native.GlobalLock(mem);
+            if (p == IntPtr.Zero) { Native.GlobalFree(mem); return false; }
+            Marshal.Copy(text.ToCharArray(), 0, p, text.Length);
+            Marshal.WriteInt16(p, text.Length * 2, 0);
+            Native.GlobalUnlock(mem);
+            bool open = false;
+            for (int i = 0; i < 5 && !open; i++)
+            {
+                open = Native.OpenClipboard(owner);
+                if (!open) Thread.Sleep(20);
+            }
+            if (!open) { Native.GlobalFree(mem); return false; }
+            bool ok = Native.EmptyClipboard() && Native.SetClipboardData(Native.CF_UNICODETEXT, mem) != IntPtr.Zero;
+            Native.CloseClipboard();
+            if (!ok) Native.GlobalFree(mem); // Windows owns the memory only after a set that worked
+            return ok;
+        }
+
+        static string When(long ticks)
+        {
+            if (ticks <= 0 || ticks > DateTime.MaxValue.Ticks) return "?";
+            return new DateTime(ticks, DateTimeKind.Utc).ToLocalTime()
+                .ToString("dd/MM/yyyy HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        string AboutText()
+        {
+            return (tablesFailed ? "Lưu ý: " + TablesWarning + "\n\n" : "") +
                 (hook.Removed > 0 ? "Từ lúc mở, Windows đã ngắt vietype khỏi bàn phím " + hook.Removed +
                     " lần và vietype đã tự nối lại.\n\n" : "") +
                 "Gõ tiếng Việt bằng Telex hoặc VNI.\n\n" +
-                "vietype không kết nối mạng và không lưu phím bạn gõ. Nó chỉ nhớ chữ đang gõ và " +
-                "chữ vừa gõ xong, trong bộ nhớ, và bỏ đi khi bạn bấm chuột, bấm phím mũi tên hay " +
-                "đổi cửa sổ.\n\n" +
+                "vietype không lưu phím bạn gõ và không gửi phím hay chữ bạn gõ đi đâu. Nó chỉ nhớ chữ đang gõ và " +
+                "chữ vừa gõ xong, trong bộ nhớ, và bỏ đi khi bạn bấm chuột, bấm phím mũi tên hay đổi cửa sổ.\n\n" +
+                "Kiểm tra bản mới: nhiều nhất mỗi ngày một lần, vietype hỏi GitHub (api.github.com) số phiên bản " +
+                "mới nhất của vietype. Câu hỏi này giống hệt nhau ở mọi máy: không kèm phím, chữ, cài đặt hay mã " +
+                "nhận dạng nào. GitHub thấy địa chỉ IP của máy bạn, như khi bạn mở một trang web. vietype không tự " +
+                "tải và không tự cài gì. Muốn tắt, bấm chuột phải vào biểu tượng và bỏ chọn \"Tự kiểm tra bản mới\".\n" +
+                UpdateCheck.Status(updateOn, updateAsked, updateResult, UpdateCheck.ParseVersion(Program.Version), When(updateLast)) + "\n\n" +
+                "Số liệu sử dụng: mỗi ngày vietype đếm bốn con số: số chữ bạn gõ xong khi vietype đang bật, số lần " +
+                "bạn bấm Shift hai lần để đổi chữ, số lần bạn bấm Ctrl+Shift, và số lần vietype tự trả lại phím đã " +
+                "gõ. Đó chỉ là số đếm: không có phím, không có chữ, không có tên chương trình. Chúng nằm trên máy " +
+                "này, trong registry ở HKCU\\Software\\vietype\\Usage, được giữ 30 ngày, và vietype không gửi chúng " +
+                "đi đâu. Nút \"Chép số liệu\" chép các con số này vào bảng tạm (clipboard) để bạn dán vào tin nhắn, " +
+                "nếu bạn muốn gửi cho người làm vietype.\n" +
+                usage.Total() + "\n\n" +
                 "Khi gặp lỗi, vietype ghi một báo cáo vào file crash.txt trong thư mục " +
                 "%LOCALAPPDATA%\\vietype. Báo cáo chỉ có tên lỗi, vị trí lỗi trong mã nguồn, phiên bản " +
                 "vietype và phiên bản Windows. Nó không chứa phím hay chữ bạn gõ, và vietype không gửi " +
@@ -951,11 +1190,66 @@ namespace Vietype
                 "khẩu của Windows và của trình duyệt (Chrome, Edge, Cốc Cốc, Firefox) bằng cách hỏi " +
                 "Windows một câu có hoặc không; nó không bao giờ đọc chữ trong ô. Nếu một chương " +
                 "trình không trả lời, hãy tắt tiếng Việt (Ctrl+Shift) trước khi gõ mật khẩu.\n\n" +
-                "Cài đặt, trạng thái theo ứng dụng và bảng gõ tắt nằm trong registry ở HKCU\\Software\\vietype.\n\n" +
+                "Cài đặt, trạng thái theo ứng dụng, bảng gõ tắt và số liệu sử dụng nằm trong registry ở HKCU\\Software\\vietype.\n\n" +
                 "Bảng tần suất từ tiếng Anh và tiếng Việt lấy từ wordfreq của Robyn Speer " +
                 "(github.com/rspeer/wordfreq), giấy phép CC BY-SA 4.0. Danh sách từ ghép tiếng Việt " +
-                "lấy từ Wiktionary tiếng Anh (en.wiktionary.org, qua kaikki.org), giấy phép CC BY-SA 4.0.",
-                "Giới thiệu vietype", Native.MB_OK | Native.MB_ICONINFORMATION);
+                "lấy từ Wiktionary tiếng Anh (en.wiktionary.org, qua kaikki.org), giấy phép CC BY-SA 4.0.";
+        }
+
+        void ShowAbout()
+        {
+            FlushUsage(true);
+            bool newer = updateOn && UpdateCheck.Newer(updateResult, UpdateCheck.ParseVersion(Program.Version));
+            int button = AboutBox(AboutText(), newer);
+            if (button == AboutOpen) OpenReleases();
+            else if (button == AboutCopy)
+            {
+                string summary = usage.Summary(Program.Version);
+                Native.MessageBox(IntPtr.Zero, CopyText(hwnd, summary) ? string.Format(CopiedText, summary) : CopyFailedText,
+                    "vietype", Native.MB_OK | Native.MB_ICONINFORMATION);
+            }
+        }
+
+        int AboutBox(string text, bool withOpen)
+        {
+            string[] labels = withOpen ? new[] { "Mở trang tải về", "Chép số liệu", "Đóng" } : new[] { "Chép số liệu", "Đóng" };
+            int[] ids = withOpen ? new[] { AboutOpen, AboutCopy, Native.IDCANCEL } : new[] { AboutCopy, Native.IDCANCEL };
+            int size = 4 + IntPtr.Size;
+            IntPtr buttons = Marshal.AllocHGlobal(size * labels.Length);
+            var texts = new IntPtr[labels.Length];
+            try
+            {
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    texts[i] = Marshal.StringToHGlobalUni(labels[i]);
+                    Marshal.WriteInt32(buttons, i * size, ids[i]);
+                    Marshal.WriteIntPtr(buttons, i * size + 4, texts[i]);
+                }
+                var config = new Native.TASKDIALOGCONFIG
+                {
+                    cbSize = (uint)Marshal.SizeOf(typeof(Native.TASKDIALOGCONFIG)),
+                    dwFlags = Native.TDF_ALLOW_DIALOG_CANCELLATION,
+                    pszWindowTitle = "Giới thiệu vietype",
+                    hMainIcon = new IntPtr(65533), // TD_INFORMATION_ICON
+                    pszMainInstruction = "vietype " + Program.Version,
+                    pszContent = text,
+                    cButtons = (uint)labels.Length,
+                    pButtons = buttons,
+                    nDefaultButton = Native.IDCANCEL,
+                    cxWidth = 420
+                };
+                int button;
+                if (Native.TaskDialogIndirect(ref config, out button, IntPtr.Zero, IntPtr.Zero) == 0) return button;
+            }
+            catch (EntryPointNotFoundException) { }
+            finally
+            {
+                foreach (IntPtr t in texts) if (t != IntPtr.Zero) Marshal.FreeHGlobal(t);
+                Marshal.FreeHGlobal(buttons);
+            }
+            Native.MessageBox(IntPtr.Zero, "vietype " + Program.Version + "\n\n" + text, "Giới thiệu vietype",
+                Native.MB_OK | Native.MB_ICONINFORMATION);
+            return Native.IDCANCEL;
         }
 
         static bool ReadBool(RegistryKey k, string name, bool fallback)
@@ -978,6 +1272,15 @@ namespace Vietype
                 hook.ShortcutsEnabled = ReadBool(k, "ShortcutsEnabled", true);
                 hook.PasswordCheck = ReadBool(k, "PasswordCheck", true);
                 adminNoticeShown = ReadBool(k, "AdminNotice", false);
+                updateOn = ReadBool(k, "UpdateCheck", true);
+                updateNoticeShown = ReadBool(k, "UpdateNotice", false);
+                object last = k.GetValue("UpdateLast");
+                updateLast = last is long ? (long)last : 0;
+                object result = k.GetValue("UpdateResult");
+                updateAsked = result is int;
+                updateResult = updateAsked && UpdateCheck.IsVersion((int)result) ? (int)result : UpdateCheck.NoAnswer;
+                object told = k.GetValue("UpdateTold");
+                updateTold = told is int ? (int)told : 0;
             }
         }
 
@@ -1113,6 +1416,9 @@ namespace Vietype
         public void Dispose()
         {
             closing = true;
+            StopUpdateCheck();
+            try { FlushUsage(false); }
+            catch (Exception) { }
             if (hwnd != IntPtr.Zero) Native.KillTimer(hwnd, new UIntPtr(HookTimer));
             if (winEventHook != IntPtr.Zero) { Native.UnhookWinEvent(winEventHook); winEventHook = IntPtr.Zero; }
             hook.Dispose();

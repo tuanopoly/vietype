@@ -17,8 +17,8 @@
 #   4. test.cmd deep ends with "0 failed".
 #   5. The eval numbers (M1 tuning half, public text, the 157 lines, the traps) match
 #      eval\gates.txt line for line.
-#   6. tests\live.ps1 ran capture, tray, real, real -Parts notepad,layouts, hookloss and
-#      crash on this exact vietype.exe (same SHA-256), each with exit 0, "all passed" and no
+#   6. tests\live.ps1 ran capture, tray, real, real -Parts notepad,layouts, hookloss, crash
+#      and update on this exact vietype.exe (same SHA-256), each with exit 0, "all passed" and no
 #      FAIL line.
 #   7. eval\m1\scores.tsv has the M1 score row of this version (README, "Where things are").
 # VirusTotal (U3) stays a step by hand after the zip: look up the hash, upload if unknown.
@@ -106,7 +106,7 @@ foreach ($f in Get-ChildItem scratch\live-tests -Filter *.txt -ErrorAction Silen
     $good = ($t[2] -eq 'exit: 0') -and ($t -contains 'all passed') -and -not ($t | Where-Object { $_ -match '^FAIL' })
     if (-not $runs.ContainsKey($kind) -or $good) { $runs[$kind] = @{ good = $good; file = $f.Name } }
 }
-foreach ($kind in @('capture', 'tray', 'real', 'real notepad,layouts', 'hookloss', 'crash')) {
+foreach ($kind in @('capture', 'tray', 'real', 'real notepad,layouts', 'hookloss', 'crash', 'update')) {
     if (-not $runs.ContainsKey($kind)) { Bad "live: no run of '$kind' on this build (tests\live.ps1)" }
     elseif ($runs[$kind].good) { Ok "live: $kind passed ($($runs[$kind].file))" }
     else { Bad "live: $kind did not pass ($($runs[$kind].file))" }

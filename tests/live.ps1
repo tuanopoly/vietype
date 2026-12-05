@@ -15,6 +15,10 @@
 #   tests\live.ps1 crash [-Parts ui,thread] [-Out folder]
 #                                               crash handler, tests\CrashTest.cs: starts the
 #                                               app with --crash-test, saves pictures
+#   tests\live.ps1 update -Latest <version> [-Parts child,notice,check,off,toast] [-Out folder]
+#                                               update check, tests\UpdateLiveTest.cs: tests
+#                                               --check-update, the one-time notice, daily check,
+#                                               off switch and notification, saves pictures
 #   -Exe <vietype.exe>  tests another build (default build\vietype.exe, made by build.cmd)
 #   -BuildOnly          builds the test program and stops
 #
@@ -29,8 +33,8 @@
 # Windows gives the keyboard focus only to a window that the user started, so a test run from
 # a background shell can fail with "lost focus". The tests type only into windows of their own.
 param(
-    [Parameter(Mandatory = $true, Position = 0)][ValidateSet('capture', 'tray', 'real', 'hookloss', 'crash')][string]$Test,
-    [string]$Exe = '', [string]$Name = '', [string]$Out = '', [string]$Parts = '',
+    [Parameter(Mandatory = $true, Position = 0)][ValidateSet('capture', 'tray', 'real', 'hookloss', 'crash', 'update')][string]$Test,
+    [string]$Exe = '', [string]$Name = '', [string]$Out = '', [string]$Parts = '', [string]$Latest = '',
     [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
@@ -60,6 +64,10 @@ switch ($Test) {
         $prog = 'build\crash-test.exe'
         & $csc /nologo /codepage:65001 /target:exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:$prog tests\CrashTest.cs
     }
+    'update' {
+        $prog = 'build\update-live-test.exe'
+        & $csc /nologo /codepage:65001 /target:exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:$prog tests\UpdateLiveTest.cs
+    }
 }
 if ($LASTEXITCODE) { "build of $prog failed"; exit 2 }
 if ($BuildOnly) { "built $prog"; exit 0 }
@@ -67,7 +75,7 @@ if ($BuildOnly) { "built $prog"; exit 0 }
 if (-not $Exe) { $Exe = 'build\vietype.exe' }
 $Exe = (Resolve-Path $Exe).Path
 if (-not $Name) { $Name = "$Test-" + (Get-Date -Format 'yyyyMMdd-HHmmss') }
-if (($Test -eq 'tray' -or $Test -eq 'crash') -and -not $Out) { $Out = "scratch\live-tests\$Name" }
+if (($Test -eq 'tray' -or $Test -eq 'crash' -or $Test -eq 'update') -and -not $Out) { $Out = "scratch\live-tests\$Name" }
 if ($Out) { New-Item -ItemType Directory -Force $Out | Out-Null; $Out = (Resolve-Path $Out).Path }
 
 Add-Type @'
@@ -113,7 +121,9 @@ try {
     $env:VIETYPE_PARTS = $Parts
     $env:VIETYPE_PICTURES = $(if ($Test -eq 'real') { $Out } else { '' })
     $ErrorActionPreference = 'Continue'
-    if ($Test -eq 'tray' -or $Test -eq 'crash') { $lines = & $prog $Exe $Out 2>&1 } else { $lines = & $prog $Exe 2>&1 }
+    if ($Test -eq 'update') { $lines = & $prog $Exe $Out $Latest 2>&1 }
+    elseif ($Test -eq 'tray' -or $Test -eq 'crash') { $lines = & $prog $Exe $Out 2>&1 }
+    else { $lines = & $prog $Exe 2>&1 }
     $code = $LASTEXITCODE
 }
 finally {

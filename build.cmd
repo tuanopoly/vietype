@@ -14,5 +14,5 @@ if not exist build mkdir build
   /win32manifest:src\app.manifest /win32icon:assets\vietype.ico ^
   /reference:System.Windows.Forms.dll /reference:System.Drawing.dll ^
   /resource:assets\lang-data.bin.gz,vietype.lang-data.gz ^
-  /out:build\vietype.exe src\Engine.cs src\Features.cs src\LangModel.cs src\Composer.cs src\PasswordWatch.cs src\CrashReport.cs src\KeyboardHook.cs src\ShortcutsDialog.cs src\TrayApp.cs || exit /b 1
+  /out:build\vietype.exe src\Engine.cs src\Features.cs src\LangModel.cs src\Composer.cs src\PasswordWatch.cs src\CrashReport.cs src\UpdateCheck.cs src\Usage.cs src\KeyboardHook.cs src\ShortcutsDialog.cs src\TrayApp.cs || exit /b 1
 for %%F in (build\vietype.exe) do echo Built %%~fF, %%~zF bytes

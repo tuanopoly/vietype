@@ -1,22 +1,36 @@
-﻿vietype 0.5.0: gõ tiếng Việt bằng Telex hoặc VNI
+﻿vietype 0.6.0: gõ tiếng Việt bằng Telex hoặc VNI
 
 CÀI ĐẶT
-1. Giải nén file zip. Tạo một thư mục riêng cho vietype, ví dụ Documents\vietype, và chép
+1. Chỉ tải vietype từ trang chính thức: github.com/tuanopoly/vietype/releases. Nếu một
+   người quen gửi file cho bạn, hãy làm mục KIỂM TRA FILE trước khi chạy.
+2. Giải nén file zip. Tạo một thư mục riêng cho vietype, ví dụ Documents\vietype, và chép
    vietype.exe vào đó. Đừng chạy thẳng từ thư mục Downloads, nơi có nhiều file tải về khác.
-2. Bấm đúp vào vietype.exe. Chữ V màu đỏ sẽ hiện ở khay hệ thống, góc dưới bên phải
+3. Bấm đúp vào vietype.exe. Chữ V màu đỏ sẽ hiện ở khay hệ thống, góc dưới bên phải
    màn hình. Nếu không thấy, bấm vào mũi tên ^ cạnh đồng hồ.
-3. Lần đầu mở, Windows có thể báo "Windows protected your PC". Bấm "More info" rồi
-   "Run anyway". Windows báo vậy với mọi app chưa có chữ ký số trả phí. Thông báo này không
-   cho biết file có an toàn hay không, nên hãy làm mục KIỂM TRA FILE trước khi chạy.
 
-Không cần cài, không cần quyền Administrator, không cần mạng.
+Không cần cài, không cần quyền Administrator. vietype gõ được khi máy không có mạng.
+
+KHI WINDOWS CHẶN
+vietype chưa có chữ ký số, nên lần đầu mở, Windows có thể chặn theo một trong hai cách.
+- Cửa sổ "Windows protected your PC" (SmartScreen): bấm "More info" rồi "Run anyway".
+  Windows báo vậy với mọi chương trình mới chưa có chữ ký số. Thông báo này không cho biết
+  file có an toàn hay không, nên hãy làm mục KIỂM TRA FILE trước.
+- Thông báo "Smart App Control blocked an app that may be unsafe", không có nút nào để chạy
+  tiếp: máy bạn đang bật Smart App Control, và nó không cho chạy chương trình chưa có chữ
+  ký số. vietype đang xin chữ ký số miễn phí dành cho phần mềm mã nguồn mở. Khi có, bản mới
+  sẽ chạy được trên máy bạn. Cho tới lúc đó, cách duy nhất là tắt Smart App Control trong
+  Settings > Privacy & security > Windows Security > App & browser control. Việc này bỏ
+  một lớp bảo vệ của cả máy, và Windows có thể không cho bật lại nếu không cài lại
+  Windows. Hãy đọc kỹ lời cảnh báo của Windows, và đừng tắt chỉ vì vietype nếu bạn không
+  chắc.
 
 KIỂM TRA FILE
-Chỉ chạy vietype.exe khi chính người gửi xác nhận là họ gửi. Người gửi nhắn cho bạn mã
-SHA-256 của file trong một tin nhắn riêng, hoặc đọc qua điện thoại. Mở Command Prompt ở thư
-mục chứa file và chạy:
+Mã SHA-256 của vietype.exe trong từng bản nằm trên trang github.com/tuanopoly/vietype/releases,
+ở phần mô tả của bản đó. Mở Command Prompt ở thư mục chứa file và chạy:
    certutil -hashfile vietype.exe SHA256
-Nếu dãy chữ số hiện ra khác mã người gửi đưa, dù chỉ một ký tự, đừng chạy file.
+Nếu dãy chữ số hiện ra khác mã trên trang, dù chỉ một ký tự, đừng chạy file.
+Nếu một người quen gửi file cho bạn, hãy so với mã trên trang đó, hoặc nhờ họ nhắn mã trong
+một tin nhắn riêng hay đọc qua điện thoại. Chỉ chạy khi chính họ xác nhận là họ đã gửi.
 
 BẬT VÀ TẮT
 - Bấm Ctrl+Shift rồi thả ra, hoặc bấm vào biểu tượng: đổi giữa tiếng Việt (V đỏ)
@@ -90,8 +104,43 @@ Ctrl+Shift để tắt tiếng Việt rồi gõ lại.
 Muốn tắt tính năng này: bấm chuột phải vào biểu tượng và bỏ chọn "Để nguyên phím trong ô
 mật khẩu của trình duyệt". Ô mật khẩu của Windows thì luôn được để nguyên.
 
+KIỂM TRA BẢN MỚI
+- Nhiều nhất mỗi ngày một lần, vietype hỏi GitHub (api.github.com) số phiên bản mới nhất
+  của vietype. Tính năng này bật sẵn.
+- Câu hỏi giống hệt nhau ở mọi máy. Nó không kèm phím hay chữ bạn gõ, cài đặt, tên máy, mã
+  nhận dạng, và cũng không kèm số phiên bản bạn đang dùng. GitHub thấy địa chỉ IP của máy
+  bạn và giờ hỏi, như mọi trang web bạn mở. GitHub dùng thông tin đó theo chính sách quyền
+  riêng tư của họ ("GitHub General Privacy Statement" trên docs.github.com).
+- Lần đầu, vietype chỉ hiện một thông báo cho bạn biết việc này và chưa hỏi gì. Lần hỏi
+  đầu tiên diễn ra sớm nhất là một ngày sau, nên bạn kịp tắt trước khi có gì được gửi đi.
+- Khi có bản mới, vietype hiện một thông báo. Bấm vào thông báo đó thì trình duyệt mở trang
+  github.com/tuanopoly/vietype/releases. vietype không tự tải và không tự cài gì. Mục "Giới
+  thiệu" cho biết kết quả lần hỏi gần nhất.
+- Muốn tắt: bấm chuột phải vào biểu tượng và bỏ chọn "Tự kiểm tra bản mới". Khi đã tắt,
+  vietype không kết nối mạng.
+- Việc hỏi do một tiến trình vietype.exe thứ hai làm. Nó chạy trong giây lát rồi tự tắt, và
+  nó không thấy phím bạn gõ.
+
+SỐ LIỆU SỬ DỤNG
+- Mỗi ngày vietype đếm bốn con số: số chữ bạn gõ xong khi vietype đang bật, số lần bạn bấm
+  Shift hai lần để đổi chữ, số lần bạn bấm Ctrl+Shift, và số lần vietype tự trả lại phím đã
+  gõ (ví dụ "tôl" thành "tool").
+- Đó chỉ là số đếm. Không có phím, không có chữ, không có tên chương trình. Trong ô mật
+  khẩu, vietype không đếm chữ.
+- Các con số nằm trên máy bạn, trong registry ở HKCU\Software\vietype\Usage, mỗi ngày một
+  dòng, và được giữ 30 ngày. vietype không gửi chúng đi đâu. Lệnh ở bước 3 mục GỠ BỎ xóa
+  cả chúng.
+- Mục "Giới thiệu" có nút "Chép số liệu". Nút này chép các con số vào bảng tạm (clipboard)
+  rồi hiện cho bạn xem đúng những gì đã chép. Nếu muốn giúp vietype đoán tiếng tốt hơn, bạn
+  dán chúng vào một tin nhắn cho người làm vietype. Bạn không bấm nút thì không có gì rời
+  khỏi máy.
+- Ví dụ một dòng: 2026-12-01, 0.6.0, 1532, 12, 3, 87. Nghĩa là ngày 1 tháng 12, bản 0.6.0,
+  1532 chữ, 12 lần Shift hai lần, 3 lần Ctrl+Shift, 87 lần vietype tự trả phím.
+
 QUYỀN RIÊNG TƯ
-- vietype không kết nối mạng. Mã nguồn không có dòng nào gửi dữ liệu đi đâu.
+- vietype chỉ kết nối mạng cho một việc: hỏi GitHub số phiên bản mới nhất, nhiều nhất mỗi
+  ngày một lần (xem mục KIỂM TRA BẢN MỚI). Bạn tắt được việc này, và khi đã tắt thì vietype
+  không kết nối mạng. Phím và chữ bạn gõ không bao giờ được gửi đi đâu.
 - vietype không lưu phím bạn gõ. Nó chỉ nhớ chữ đang gõ và chữ vừa gõ xong (để bạn bấm
   Shift hai lần đổi lại), cùng một con số cho biết dòng đang gõ nghiêng về tiếng nào. Tất
   cả nằm trong bộ nhớ và bị bỏ đi khi bạn bấm chuột, bấm phím mũi tên hoặc đổi cửa sổ.
@@ -104,8 +153,9 @@ QUYỀN RIÊNG TƯ
   bộ nhớ của vietype, trong đó có thể có chữ đang gõ dở.
 - Cài đặt nằm trong registry ở HKCU\Software\vietype: các tùy chọn chung, trạng thái
   bật/tắt theo tên file .exe (không bao giờ lưu tiêu đề cửa sổ) trong mục con Apps,
-  và bảng gõ tắt trong mục con Shortcuts. Danh sách tên file .exe vẫn còn sau khi bạn tắt
-  "Nhớ bật/tắt theo từng ứng dụng"; muốn xóa thì làm bước 3 ở mục GỠ BỎ.
+  bảng gõ tắt trong mục con Shortcuts, và số liệu sử dụng trong mục con Usage. Danh sách
+  tên file .exe vẫn còn sau khi bạn tắt "Nhớ bật/tắt theo từng ứng dụng"; muốn xóa thì làm
+  bước 3 ở mục GỠ BỎ.
 - Để biết tên file .exe, vietype đọc đường dẫn của chương trình đang mở rồi chỉ giữ lại
   tên file. Nó không lưu đường dẫn và không đọc tiêu đề cửa sổ.
 - vietype cũng hỏi Windows chương trình đang mở chạy bằng quyền thường hay quyền
@@ -125,6 +175,16 @@ GỠ BỎ
 5. Nếu vietype từng báo lỗi, xóa thêm thư mục báo cáo. Mở Command Prompt và chạy:
    rmdir /s /q "%LOCALAPPDATA%\vietype"
 
+BÁO LỖI VÀ GÓP Ý
+- Trang báo lỗi: github.com/tuanopoly/vietype/issues (cần tài khoản GitHub, miễn phí). Hãy
+  viết: bạn gõ những phím nào, bạn thấy gì, bạn muốn thấy gì, ở chương trình nào, và số
+  phiên bản vietype trong mục "Giới thiệu".
+- Trang này công khai, ai cũng đọc được. Đừng dán mật khẩu hay nội dung riêng tư vào đó.
+- Nếu vietype từng báo lỗi và ghi file %LOCALAPPDATA%\vietype\crash.txt, hãy mở file đó
+  bằng Notepad, đọc qua, rồi dán nội dung vào báo cáo.
+- Nếu một chương trình diệt virus chặn vietype, hãy cho biết tên chương trình đó và tên mà
+  nó gọi vietype.
+
 LƯU Ý
 - Tắt bộ gõ khác (UniKey, EVKey, bàn phím tiếng Việt của Windows) trước khi dùng,
   nếu không chữ sẽ bị thêm dấu hai lần.
@@ -137,8 +197,8 @@ LƯU Ý
   Nếu bị đổi, bấm Shift hai lần.
 - Nếu vietype báo "thiếu bảng từ" (trong thông báo lúc mở, trong dòng chữ hiện ra khi để
   chuột lên biểu tượng, hoặc trong mục "Giới thiệu"), file vietype.exe đã hỏng. vietype vẫn
-  gõ được dấu nhưng không tự nhận được tiếng Anh. Hãy xin lại file từ người gửi và làm lại
-  mục KIỂM TRA FILE.
+  gõ được dấu nhưng không tự nhận được tiếng Anh. Hãy tải lại từ trang
+  github.com/tuanopoly/vietype/releases và làm lại mục KIỂM TRA FILE.
 - vietype không gõ được vào cửa sổ đang chạy bằng quyền Administrator, như Task
   Manager: Windows không cho nó thấy phím bạn gõ ở đó. Lần đầu bạn mở một cửa sổ như vậy,
   vietype hiện một thông báo. Sau đó, khi để chuột lên biểu tượng, dòng chữ hiện ra cũng

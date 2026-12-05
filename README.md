@@ -2,7 +2,7 @@
 
 vietype types Vietnamese on Windows 10 and 11 with Telex or VNI, and it tells English words from
 Vietnamese ones on its own. Type `I like hats` and `em đi hát` in the same line and both come out
-right, with no key to switch. It is one 484 KB `.exe` with no installer. It needs no admin rights,
+right, with no key to switch. It is one 503 KB `.exe` with no installer. It needs no admin rights,
 and it uses about 9 to 10 MB of memory.
 
 It runs on .NET Framework 4.8, which ships with Windows, so there is nothing else to download.
@@ -19,8 +19,8 @@ guide in Vietnamese.
    result with the hash on the Releases page. Stop if they differ.
 3. Double-click `vietype.exe`. The `.exe` has no code signature yet, so Windows SmartScreen says
    "Windows protected your PC". Click "More info", then "Run anyway". On a PC with Smart App
-   Control on, Windows blocks the app with no way to run it. A free signature from SignPath
-   Foundation is planned.
+   Control on, Windows blocks the app with no way to run it. vietype has applied to SignPath
+   Foundation for a free signature.
 
 A `V` icon appears in the tray. Ctrl+Shift, pressed and released alone, turns Vietnamese on and
 off. So does a left click on the icon. Right-click it for the menu: Telex or VNI, the old or new
@@ -58,24 +58,47 @@ came out wrong (0.131%). Plain Telex gets 9.8% of the same words wrong.
 
 ## Privacy
 
-`tests/source-rules.ps1` checks the first, second and fourth point against the source each time
+This section is the privacy policy of vietype. `tests/source-rules.ps1` checks the points
+about the network, files, the registry and the clipboard against the source each time
 `test.cmd` runs.
 
-- The app has no network code. It reads no file, apart from checking that its start-up path
-  exists, and it writes one: a crash report.
-- It keeps only the word being typed, its raw keys and the last word in memory, and never writes
-  a key press anywhere. A click, an arrow key or a window change drops them, and the buffers are
-  filled with zeros.
+- Nothing you type leaves the PC. The app keeps only the word being typed, its raw keys and
+  the last word in memory, and never writes a key press anywhere. A click, an arrow key or a
+  window change drops them, and the buffers are filled with zeros.
+- The app makes one kind of network request. At most once a day it asks GitHub for the
+  newest version number:
+  `GET https://api.github.com/repos/tuanopoly/vietype/releases/latest`. The request is the
+  same from every copy. It carries no identifier, no setting, nothing typed, and not the
+  version you run. GitHub sees your IP address and the time, as any website you open does,
+  and handles them under the
+  [GitHub General Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+- The check is on by default. The first time, the app shows a notice and sends nothing for
+  a day. To turn the check off, right-click the tray icon and untick "Tự kiểm tra bản mới".
+  With the item unticked the app makes no network request.
+- When a newer version exists, the app shows one notification. A click opens
+  `https://github.com/tuanopoly/vietype/releases` in your browser. The app downloads nothing
+  and installs nothing.
+- The request runs in a second process, `vietype.exe --check-update`, which lives for a
+  moment and has no keyboard hook. `src/UpdateCheck.cs` is the only file with network code,
+  and a source rule pins its one request by a hash.
+- The app counts four numbers a day and keeps them on the PC for 30 days: words finished,
+  Shift-twice changes, Ctrl+Shift switches, and the times it put your typed keys back by
+  itself. No key, no word and no program name is in them, and the app sends them nowhere.
+  "Chép số liệu" in "Giới thiệu" copies them to the clipboard, so that you can send them if
+  you want to help. The app writes to the clipboard only then and never reads it.
+- It reads no file, apart from checking that its start-up path exists, and it writes one: a
+  crash report.
 - The crash report, `%LOCALAPPDATA%\vietype\crash.txt`, holds the type of the error, the methods
   on its stack, the app and Windows versions, the time and how long the app ran. It never holds
   the text of an error or anything typed, and the app sends it nowhere.
-- Settings live under `HKCU\Software\vietype`, plus one start-up value while "Khởi động cùng
-  Windows" is ticked. `reg delete HKCU\Software\vietype /f` removes all of them.
+- Settings and the daily counts live under `HKCU\Software\vietype`, plus one start-up value
+  while "Khởi động cùng Windows" is ticked. `reg delete HKCU\Software\vietype /f` removes all
+  of them.
 - It runs as the normal user and asks for no admin rights.
 
 A keyboard hook is also how keyloggers work. That is why every Vietnamese typing tool on Windows
-uses one, and why some antivirus engines flag new ones by heuristics. On VirusTotal, 7 of 68
-engines flag v0.5.0, all by heuristic or machine-learning scores; Microsoft Defender, Kaspersky
+uses one, and why some antivirus engines flag new ones by heuristics. On VirusTotal, 7 of 69
+engines flag v0.6.0, all by heuristic or machine-learning scores; Microsoft Defender, Kaspersky
 and ESET find nothing.
 
 ## Known limits
@@ -127,8 +150,11 @@ their wording: "Free code signing provided by SignPath.io, certificate by SignPa
   tests.
 - Committer, reviewer and approver: [tuanopoly](https://github.com/tuanopoly). A change from
   anyone else is reviewed before it is merged, and each signing is approved by hand.
-- Privacy: the app sends nothing over the network. The "Privacy" section above lists everything
-  it reads and writes.
+- Privacy policy: the "Privacy" section above. In short: by default the app sends one
+  request a day to GitHub to ask for the newest version number. The request carries nothing
+  about you or your PC, and the tray menu item "Tự kiểm tra bản mới" turns it off. The app
+  says so in a notice a day before the first request, in "Giới thiệu" and in the guide. It
+  transfers nothing else to any other system.
 
 ## Licence
 

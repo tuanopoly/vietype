@@ -1,14 +1,21 @@
 # Checks the privacy promises in README.md against the source in src\. test.cmd runs it
 # before the unit tests. Each rule prints the file and line that breaks it.
-#  1. No network code: no System.Net, socket or web client.
+#  1. Network code: only UpdateCheck.Fetch(), which runs in the child process
+#     "vietype.exe --check-update" (checked before Crash.Install in Program.Main). Its body
+#     is pinned by SHA-256 hash, the two GitHub URLs are the only addresses in src\,
+#     UpdateCheck.cs touches no typing or settings class, and Process.Start is pinned to its
+#     three calls.
 #  2. No file access, apart from one File.Exists on the saved start-up path and the two
 #     calls in CrashReport.cs that write the crash report.
 #  3. No window titles are read.
-#  4. The registry: only HKCU, only the four keys below, only the value names below.
+#  4. The registry: only HKCU, only the five keys below, only the fifteen value names below,
+#     and only the three variable-name writes (Apps, Shortcuts, Usage).
 #  5. The crash report holds no text of an error and nothing from the rest of the app: what
 #     goes to disk is the result of CrashReport.Build and nothing else, Build takes no text
 #     but the version, and CrashReport.cs reads none of the properties of an error that can
 #     quote a value (decision D2). No other file shows or keeps the text of an error either.
+#  6. Hook callbacks (OnKey, OnMouse) keep their normal path and report at most one error.
+#  7. Usage.cs has no clock, registry or typing class, and the clipboard is write-only.
 # When a promise changes on purpose (decision D3 allows an update check), change the rule here
 # and the promise in README.md, docs\huong-dan.txt and the About box in the same commit.
 # -src: another source folder, for a check of the rules themselves on a changed copy.
@@ -19,11 +26,191 @@ function Fail([string]$rule, $hit) {
     $script:bad++
     Write-Output ("FAIL source rule {0}: {1}:{2}: {3}" -f $rule, (Split-Path $hit.Path -Leaf), $hit.LineNumber, $hit.Line.Trim())
 }
+function FailMsg([string]$rule, [string]$msg) {
+    $script:bad++
+    Write-Output ("FAIL source rule {0}: {1}" -f $rule, $msg)
+}
+function Extract-Method([string]$text, [string]$sig) {
+    $idx = $text.IndexOf($sig)
+    if ($idx -lt 0) { return $null }
+    $open = $text.IndexOf('{', $idx)
+    if ($open -lt 0) { return $null }
+    $depth = 0
+    for ($i = $open; $i -lt $text.Length; $i++) {
+        if ($text[$i] -eq '{') { $depth++ }
+        elseif ($text[$i] -eq '}') {
+            $depth--
+            if ($depth -eq 0) { return $text.Substring($open, $i - $open + 1) }
+        }
+    }
+    return $null
+}
+function Strip-Comments([string]$s) {
+    return [regex]::Replace($s, '//[^\r\n]*', '')
+}
+function Strip-CatchBlocks([string]$body) {
+    $res = New-Object System.Text.StringBuilder
+    $i = 0
+    while ($i -lt $body.Length) {
+        $m = [regex]::Match($body.Substring($i), '\bcatch\b[^{]*\{')
+        if (-not $m.Success) { [void]$res.Append($body.Substring($i)); break }
+        [void]$res.Append($body.Substring($i, $m.Index))
+        $pos = $i + $m.Index + $m.Length - 1
+        $depth = 0
+        for ($j = $pos; $j -lt $body.Length; $j++) {
+            if ($body[$j] -eq '{') { $depth++ }
+            elseif ($body[$j] -eq '}') {
+                $depth--
+                if ($depth -eq 0) { $i = $j + 1; break }
+            }
+        }
+    }
+    return $res.ToString()
+}
 
 $files = Get-ChildItem $src -Filter *.cs
 
-$net = 'System\.Net|\bSocket\b|WebClient|HttpClient|WebRequest|\bDns\.|TcpClient|UdpClient|WinHttp|WinINet|InternetOpen|URLDownload'
-$files | Select-String -Pattern $net | ForEach-Object { Fail 'no-network' $_ }
+# Rule 1. Network code only inside UpdateCheck.Fetch(), pinned by SHA-256 hash.
+$net = 'System\.Net|\bSocket\b|WebClient|HttpClient|WebRequest|HttpWebRe|WebSocket|ServicePointManager|NetworkCredential|\bDns\.|TcpClient|UdpClient|WinHttp|WinINet|InternetOpen|URLDownload'
+$files | Where-Object { $_.Name -ne 'UpdateCheck.cs' } | Select-String -Pattern $net | ForEach-Object { Fail 'no-network' $_ }
+
+$apiConst = 'public const string ApiUrl = "https://api.github.com/repos/tuanopoly/vietype/releases/latest";'
+$relConst = 'public const string ReleasesUrl = "https://github.com/tuanopoly/vietype/releases";'
+$agentConst = 'public const string Agent = "vietype";'
+$expectedFetchHash = 'd7954addfd6febb3602033c0647b610358aedbdb92abef5885d699a16ceaf651'
+
+$updateFile = $files | Where-Object { $_.Name -eq 'UpdateCheck.cs' }
+if (-not $updateFile) {
+    FailMsg 'update-request-pinned' 'UpdateCheck.cs not found'
+} else {
+    $uText = [System.IO.File]::ReadAllText($updateFile.FullName)
+    $uLines = [System.IO.File]::ReadAllLines($updateFile.FullName)
+    $fetchBody = Extract-Method $uText 'static int Fetch()'
+    if (-not $fetchBody) {
+        FailMsg 'update-request-pinned' 'UpdateCheck.cs: static int Fetch() not found'
+    } else {
+        # No network match anywhere in UpdateCheck.cs outside Fetch(), comments removed.
+        $idx = $uText.IndexOf('static int Fetch()')
+        $open = $uText.IndexOf('{', $idx)
+        $outside = $uText.Substring(0, $open) + $uText.Substring($open + $fetchBody.Length)
+        if ((Strip-Comments $outside) -match $net) {
+            FailMsg 'no-network' 'UpdateCheck.cs: network token outside static int Fetch()'
+        }
+        $norm = [regex]::Replace((Strip-Comments $fetchBody), '\s+', '')
+        $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm))
+        $hex = ($sha | ForEach-Object { $_.ToString('x2') }) -join ''
+        if ($hex -ne $expectedFetchHash) {
+            FailMsg 'update-request-pinned' ("UpdateCheck.cs: Fetch() SHA-256 is {0} ({1} chars), expected {2}" -f $hex, $norm.Length, $expectedFetchHash)
+        }
+    }
+    foreach ($c in @($apiConst, $relConst, $agentConst)) {
+        $n = @($uLines | Where-Object { $_.Trim() -eq $c }).Count
+        if ($n -ne 1) {
+            FailMsg 'update-request-pinned' ("UpdateCheck.cs: expected constant once, found {0} times: {1}" -f $n, $c)
+        }
+    }
+
+    # update-check-alone
+    $uClean = Strip-Comments $uText
+    $uForbidden = '\b(Composer|Engine|KeyboardHook|TrayApp|Features|LangModel|PasswordWatch|Program|Usage|Registry|Native|Clipboard|GetString|Encoding)\b'
+    foreach ($m in [regex]::Matches($uClean, $uForbidden)) {
+        FailMsg 'update-check-alone' ("UpdateCheck.cs: forbidden reference '{0}'" -f $m.Value)
+    }
+    if (-not $uClean.Contains('public static int Child()')) {
+        FailMsg 'update-check-alone' 'UpdateCheck.cs: missing public static int Child()'
+    }
+    if (-not $uClean.Contains('public static int ParseTag(byte[] body, int length)')) {
+        FailMsg 'update-check-alone' 'UpdateCheck.cs: missing public static int ParseTag(byte[] body, int length)'
+    }
+}
+
+# no-other-address: only ApiUrl and ReleasesUrl in all of src\, comments removed.
+$addrHits = @()
+foreach ($f in $files) {
+    $n = 0
+    foreach ($line in [System.IO.File]::ReadLines($f.FullName)) {
+        $n++
+        if ((Strip-Comments $line) -match '\b(https?|ftp|wss?):') {
+            $addrHits += [PSCustomObject]@{ File = $f.Name; LineNumber = $n; Line = $line.Trim() }
+        }
+    }
+}
+$allowedAddr = @($apiConst, $relConst)
+foreach ($h in $addrHits) {
+    if ($h.File -ne 'UpdateCheck.cs' -or ($allowedAddr -notcontains $h.Line)) {
+        FailMsg 'no-other-address' ("{0}:{1}: {2}" -f $h.File, $h.LineNumber, $h.Line)
+    }
+}
+if ($addrHits.Count -ne 2) {
+    FailMsg 'no-other-address' ("expected 2 address lines in src\, found {0}" -f $addrHits.Count)
+}
+
+# update-child-first: UpdateCheck.Child( once in TrayApp.Main before Crash.Install(; \bFetch\( twice in UpdateCheck.cs.
+$childHits = @()
+$fetchHits = @()
+foreach ($f in $files) {
+    $clean = Strip-Comments ([System.IO.File]::ReadAllText($f.FullName))
+    foreach ($m in [regex]::Matches($clean, 'UpdateCheck\.Child\(')) { $childHits += $f.Name }
+    foreach ($m in [regex]::Matches($clean, '\bFetch\(')) { $fetchHits += $f.Name }
+}
+if ($childHits.Count -ne 1 -or $childHits[0] -ne 'TrayApp.cs') {
+    FailMsg 'update-child-first' ("expected UpdateCheck.Child( once in TrayApp.cs, found {0} ({1})" -f $childHits.Count, ($childHits -join ', '))
+}
+$trayFile = $files | Where-Object { $_.Name -eq 'TrayApp.cs' }
+if ($trayFile) {
+    $mainBody = Extract-Method ([System.IO.File]::ReadAllText($trayFile.FullName)) 'static void Main('
+    if (-not $mainBody) {
+        FailMsg 'update-child-first' 'TrayApp.cs: static void Main( not found'
+    } else {
+        $mClean = Strip-Comments $mainBody
+        $ci = $mClean.IndexOf('UpdateCheck.Child(')
+        $ki = $mClean.IndexOf('Crash.Install(')
+        if ($ci -lt 0 -or $ki -lt 0 -or $ci -ge $ki) {
+            FailMsg 'update-child-first' 'TrayApp.cs: UpdateCheck.Child( must appear in Main before Crash.Install('
+        }
+    }
+}
+if ($fetchHits.Count -ne 2 -or (@($fetchHits | Where-Object { $_ -ne 'UpdateCheck.cs' }).Count -gt 0)) {
+    FailMsg 'update-child-first' ("expected \bFetch\( twice in UpdateCheck.cs, found {0} ({1})" -f $fetchHits.Count, ($fetchHits -join ', '))
+} elseif ($updateFile) {
+    $childBody = Extract-Method ([System.IO.File]::ReadAllText($updateFile.FullName)) 'public static int Child()'
+    if (-not $childBody -or @([regex]::Matches((Strip-Comments $childBody), '\bFetch\(')).Count -ne 1) {
+        FailMsg 'update-child-first' 'UpdateCheck.cs: Fetch() must be called once inside Child()'
+    }
+}
+
+# process-start: exactly three pinned Process.Start( lines in src\.
+$allowedStarts = @(
+    'Process.Start(new ProcessStartInfo(TrayApp.GetExecutablePath()) { UseShellExecute = false })',
+    'Process.Start(new ProcessStartInfo(ownExePath, UpdateCheck.ChildSwitch) { UseShellExecute = false, CreateNoWindow = true })',
+    'Process.Start(new ProcessStartInfo(UpdateCheck.ReleasesUrl) { UseShellExecute = true })'
+)
+$startHits = @()
+foreach ($f in $files) {
+    $n = 0
+    foreach ($line in [System.IO.File]::ReadLines($f.FullName)) {
+        $n++
+        $code = Strip-Comments $line
+        if ($code.Contains('Process.Start(')) {
+            $startHits += [PSCustomObject]@{ File = $f.Name; LineNumber = $n; Code = $code.Trim() }
+        }
+    }
+}
+$seenStarts = @{}
+foreach ($h in $startHits) {
+    $matched = $null
+    foreach ($a in $allowedStarts) {
+        if ($h.Code.Contains($a)) { $matched = $a; break }
+    }
+    if (-not $matched) {
+        FailMsg 'process-start' ("{0}:{1}: {2}" -f $h.File, $h.LineNumber, $h.Code)
+    } else {
+        $seenStarts[$matched] = ($seenStarts[$matched] + 1)
+    }
+}
+if ($startHits.Count -ne 3 -or $seenStarts.Count -ne 3) {
+    FailMsg 'process-start' ("expected 3 pinned Process.Start( lines, found {0} ({1} distinct)" -f $startHits.Count, $seenStarts.Count)
+}
 
 $fileApi = '\bFile\.|\bDirectory\.|FileStream|StreamWriter|StreamReader|FileInfo|DirectoryInfo|CreateFile|WriteFile|ReadFile|OpenFile'
 $allowedFile = 'File\.Exists\(savedStart'
@@ -80,21 +267,24 @@ $files | Select-String -Pattern 'GetWindowText|WM_GETTEXT\b' | ForEach-Object { 
 $files | Select-String -Pattern 'Registry\.(LocalMachine|ClassesRoot|Users|CurrentConfig)' |
     ForEach-Object { Fail 'registry-hkcu-only' $_ }
 $keys = @('Software\vietype', 'Software\vietype\Apps', 'Software\vietype\Shortcuts',
-          'Software\Microsoft\Windows\CurrentVersion\Run')
+          'Software\vietype\Usage', 'Software\Microsoft\Windows\CurrentVersion\Run')
 $files | Select-String -Pattern 'const string \w+Key = @"([^"]*)"' | Where-Object {
     $keys -notcontains $_.Matches[0].Groups[1].Value } | ForEach-Object { Fail 'registry-keys' $_ }
 $names = @('Enabled', 'Method', 'NewStyle', 'AutoRestore', 'FlipKey', 'PerApp', 'ShortcutsEnabled',
-           'PasswordCheck', 'AdminNotice', 'vietype')
+           'PasswordCheck', 'AdminNotice', 'vietype',
+           'UpdateCheck', 'UpdateNotice', 'UpdateLast', 'UpdateResult', 'UpdateTold')
 $files | Select-String -Pattern '\.SetValue\("([^"]*)"' -AllMatches | ForEach-Object {
     $hit = $_
     foreach ($m in $hit.Matches) { if ($names -notcontains $m.Groups[1].Value) { Fail 'registry-value-names' $hit } }
 }
-# The other writes take their name from a variable: the .exe name under Apps and the shortcut
-# under Shortcuts. Count them, so that a new one shows up here.
+# The other writes take their name from a variable: the .exe name under Apps, the shortcut
+# under Shortcuts, and the date under Usage. Count them, so that a new one shows up here.
 $varWrites = @($files | Select-String -Pattern '\.SetValue\([^"]')
-if ($varWrites.Count -ne 2) {
+$usageWrite = 'if (row != null) k.SetValue(Usage.Name(today), row, RegistryValueKind.String);'
+$usageWriteCount = @($varWrites | Where-Object { $_.Line.Trim() -eq $usageWrite }).Count
+if ($varWrites.Count -ne 3 -or $usageWriteCount -ne 1) {
     $script:bad++
-    Write-Output ("FAIL source rule registry-value-names: {0} SetValue calls with a name from a variable, expected 2 (Apps and Shortcuts)" -f $varWrites.Count)
+    Write-Output ("FAIL source rule registry-value-names: {0} SetValue calls with a name from a variable, expected 3 (Apps, Shortcuts and Usage); usage line found {1} times" -f $varWrites.Count, $usageWriteCount)
     $varWrites | ForEach-Object { Write-Output ("  {0}:{1}: {2}" -f (Split-Path $_.Path -Leaf), $_.LineNumber, $_.Line.Trim()) }
 }
 
@@ -104,43 +294,6 @@ if ($varWrites.Count -ne 2) {
 $hookFile = $files | Where-Object { $_.Name -eq 'KeyboardHook.cs' }
 if ($hookFile) {
     $hookText = [System.IO.File]::ReadAllText($hookFile.FullName)
-    function Extract-Method([string]$text, [string]$sig) {
-        $idx = $text.IndexOf($sig)
-        if ($idx -lt 0) { return $null }
-        $open = $text.IndexOf('{', $idx)
-        if ($open -lt 0) { return $null }
-        $depth = 0
-        for ($i = $open; $i -lt $text.Length; $i++) {
-            if ($text[$i] -eq '{') { $depth++ }
-            elseif ($text[$i] -eq '}') {
-                $depth--
-                if ($depth -eq 0) { return $text.Substring($open, $i - $open + 1) }
-            }
-        }
-        return $null
-    }
-    function Strip-Comments([string]$s) {
-        return [regex]::Replace($s, '//[^\r\n]*', '')
-    }
-    function Strip-CatchBlocks([string]$body) {
-        $res = New-Object System.Text.StringBuilder
-        $i = 0
-        while ($i -lt $body.Length) {
-            $m = [regex]::Match($body.Substring($i), '\bcatch\b[^{]*\{')
-            if (-not $m.Success) { [void]$res.Append($body.Substring($i)); break }
-            [void]$res.Append($body.Substring($i, $m.Index))
-            $pos = $i + $m.Index + $m.Length - 1
-            $depth = 0
-            for ($j = $pos; $j -lt $body.Length; $j++) {
-                if ($body[$j] -eq '{') { $depth++ }
-                elseif ($body[$j] -eq '}') {
-                    $depth--
-                    if ($depth -eq 0) { $i = $j + 1; break }
-                }
-            }
-        }
-        return $res.ToString()
-    }
     $kw = @('if', 'for', 'while', 'switch', 'catch', 'sizeof', 'typeof', 'unchecked', 'checked', 'lock', 'using')
     $hookChecks = @(
         @{ name = 'OnMouse'; sig = 'IntPtr OnMouse('; allow = @('ToInt32', 'Reset', 'CallNextHookEx') },
@@ -190,6 +343,28 @@ if ($hookFile) {
         if ((Strip-Comments $hookText) -match '\bhookError\s*=\s*null\b') {
             $script:bad++
             Write-Output "FAIL source rule hook-callback-path: KeyboardHook.cs: hookError must never be cleared back to null"
+        }
+    }
+}
+
+# Rule 7. Usage.cs has no clock, registry or typing class, and the clipboard is write-only.
+$usageFile = $files | Where-Object { $_.Name -eq 'Usage.cs' }
+if (-not $usageFile) {
+    FailMsg 'usage-alone' 'Usage.cs not found'
+} else {
+    $usageClean = Strip-Comments ([System.IO.File]::ReadAllText($usageFile.FullName))
+    $usageForbidden = '\b(Registry|Environment|Composer|KeyboardHook|TrayApp|Native|Process)\b|DateTime\.(Now|UtcNow|Today)\b'
+    foreach ($m in [regex]::Matches($usageClean, $usageForbidden)) {
+        FailMsg 'usage-alone' ("Usage.cs: forbidden reference '{0}'" -f $m.Value)
+    }
+}
+$clipRead = 'GetClipboardData|IsClipboardFormatAvailable|EnumClipboardFormats|AddClipboardFormatListener|SetClipboardViewer|GetClipboardOwner|\bClipboard\.'
+foreach ($f in $files) {
+    $n = 0
+    foreach ($line in [System.IO.File]::ReadLines($f.FullName)) {
+        $n++
+        if ((Strip-Comments $line) -match $clipRead) {
+            FailMsg 'clipboard-write-only' ("{0}:{1}: {2}" -f $f.Name, $n, $line.Trim())
         }
     }
 }

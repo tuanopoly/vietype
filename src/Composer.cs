@@ -151,6 +151,12 @@ namespace Vietype
 
         readonly LangContext ctx = new LangContext();
 
+        // Usage counters (roadmap M3): numbers only, never a key or a word. Reset leaves them
+        // as they are. The app reads them and adds the difference to the day's numbers.
+        public int WordsEnded;  // words that ended on Space, Enter, Tab or a punctuation key
+        public int Flips;       // times Shift twice changed a word
+        public int Restores;    // times the app put the typed keys back by itself
+
         internal int WordLength { get { return wordLen; } }
 
         public string Word
@@ -242,6 +248,7 @@ namespace Vietype
                     CopyFixed(rawBuf, rawLen, nextBuf);
                     nextLen = rawLen;
                     unchangedAppend = nextLen == wordLen + 1 && nextBuf[wordLen] == ch && EqualPrefix(wordBuf, nextBuf, wordLen);
+                    if (!unchangedAppend) Restores++; // "tô" became "tool"
                 }
             }
 
@@ -437,6 +444,10 @@ namespace Vietype
                 }
             }
 
+            WordsEnded++;
+            if (outputStr == null && outputArr == rawBuf && !EqualChars(wordBuf, wordLen, rawBuf, rawLen)) Restores++;
+            if (prevNewArr != null && prevNewArr == lastKeysBuf) Restores++; // the word before went back to its keys
+
             Edit edit;
             if (outputStr != null)
             {
@@ -528,6 +539,7 @@ namespace Vietype
                 pinned = keys;     // flipping back from the typed keys pins Vietnamese
                 forced = !keys;
                 literal = false;
+                if (e != null) Flips++;
                 return e;
             }
             if (lastFixable && lastChoice)
@@ -539,6 +551,7 @@ namespace Vietype
                 CopyLast(targetArr, targetLen, ref lastOutBuf);
                 lastOutLen = targetLen;
                 lastLocked = true; // the user chose; the next word must not change it back
+                if (e != null) Flips++;
                 return e;
             }
             return null;

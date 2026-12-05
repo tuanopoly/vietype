@@ -62,7 +62,9 @@ def main():
     def watch_stdin():
         try:
             for line in sys.stdin:
-                if line.strip() == "done":
+                # The test's pipe can start with a UTF-8 byte-order mark when the console
+                # code page is 65001, and str.strip() keeps it.
+                if line.strip().lstrip("﻿") == "done":
                     bridge.done.emit()
                     break
         except Exception:
