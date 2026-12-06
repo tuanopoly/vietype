@@ -1,7 +1,5 @@
 # Builds vietype.exe on a clean Windows machine and runs the unit tests (roadmap U5).
-# Every release file is meant to come from this workflow, so that SignPath can sign a build that
-# results from the source in this repository. The SignPath step comes after the project is
-# approved.
+# Every release file comes from this workflow.
 name: build
 
 on:

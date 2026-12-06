@@ -19,8 +19,7 @@ guide in Vietnamese.
    result with the hash on the Releases page. Stop if they differ.
 3. Double-click `vietype.exe`. The `.exe` has no code signature yet, so Windows SmartScreen says
    "Windows protected your PC". Click "More info", then "Run anyway". On a PC with Smart App
-   Control on, Windows blocks the app with no way to run it. vietype has applied to SignPath
-   Foundation for a free signature.
+   Control on, Windows blocks the app with no way to run it.
 
 A `V` icon appears in the tray. Ctrl+Shift, pressed and released alone, turns Vietnamese on and
 off. So does a left click on the icon. Right-click it for the menu: Telex or VNI, the old or new
@@ -138,23 +137,6 @@ list of decisions, which stay private.
 
 The language tests are in `eval/`. `eval/m1/` holds the mixed Tatoeba set. Its locked half is
 scored once per release with `eval\run-locked.cmd`, and the tuning code never reads it.
-
-## Code signing policy
-
-Release files are not signed yet. The plan is to sign them through SignPath Foundation's free
-programme for open-source projects. Once SignPath approves the project, this section will carry
-their wording: "Free code signing provided by SignPath.io, certificate by SignPath Foundation."
-
-- Every release file comes from the GitHub Actions build of this repository
-  (`.github/workflows/build.yml`), which builds `vietype.exe` from the source and runs the unit
-  tests.
-- Committer, reviewer and approver: [tuanopoly](https://github.com/tuanopoly). A change from
-  anyone else is reviewed before it is merged, and each signing is approved by hand.
-- Privacy policy: the "Privacy" section above. In short: by default the app sends one
-  request a day to GitHub to ask for the newest version number. The request carries nothing
-  about you or your PC, and the tray menu item "Tự kiểm tra bản mới" turns it off. The app
-  says so in a notice a day before the first request, in "Giới thiệu" and in the guide. It
-  transfers nothing else to any other system.
 
 ## Licence
 
