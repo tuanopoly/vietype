@@ -18,11 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build with the C# compiler of .NET Framework 4.8
+      - name: Install Rust GNU toolchain
+        shell: pwsh
+        run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+
+      - name: Build native Rust executable
         shell: cmd
         run: build.cmd
 
-      - name: Unit tests
+      - name: Privacy rules and unit tests
         shell: cmd
         run: test.cmd
 

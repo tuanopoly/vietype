@@ -1,0 +1,27 @@
+[package]
+name = "vietype"
+version = "0.7.0"
+edition = "2021"
+license = "MIT"
+description = "Gõ tiếng Việt Telex và VNI"
+
+[lib]
+name = "vietype"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vietype"
+path = "src/main.rs"
+
+[[bin]]
+name = "eval_verify"
+path = "src/bin/eval_verify.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

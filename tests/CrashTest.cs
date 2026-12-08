@@ -223,9 +223,11 @@ static class CrashTest
         if (!text.Contains("\r\nwhere: " + where + "\r\n")) Fail(kind + ": the report does not say \"where: " + where + "\"");
         if (!text.Contains("\r\nends the app: " + (ends ? "yes" : "no") + "\r\n")) Fail(kind + ": wrong \"ends the app\" line");
         if (!text.Contains("\r\nerror: System.InvalidOperationException, code 0x80131509\r\n") &&
+            !text.Contains("\r\nerror: Rust.Panic, code 0x80131509\r\n") &&
             !(kind == "task" && text.Contains("\r\nerror: System.AggregateException, code 0x")))
             Fail(kind + ": the report does not name the error");
-        if (!text.Contains("  at Vietype.")) Fail(kind + ": the report names no method of the app");
+        if (!text.Contains("  at Vietype.") && !text.Contains("  at vietype."))
+            Fail(kind + ": the report names no method of the app");
         Console.WriteLine("   report: {0} bytes, {1} lines", bytes.Length, lines.Length - 1);
     }
 

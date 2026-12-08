@@ -2,19 +2,19 @@
 
 vietype types Vietnamese on Windows 10 and 11 with Telex or VNI, and it tells English words from
 Vietnamese ones on its own. Type `I like hats` and `em đi hát` in the same line and both come out
-right, with no key to switch. It is one 503 KB `.exe` with no installer. It needs no admin rights,
-and it uses about 9 to 10 MB of memory.
+right, with no key to switch. It is one 901 KB native `.exe` written in Rust with zero external
+crates, no installer, and no admin rights. It starts in about 31 ms and uses about 2.3 MB of
+private memory (less than UniKey 4.6 RC2's 3.0 MB on Windows 11).
 
-It runs on .NET Framework 4.8, which ships with Windows, so there is nothing else to download.
+It has no runtime dependency and nothing else to download.
 
 ## Download
 
 Get the zip from the [Releases page](../../releases). It holds `vietype.exe` and `huong-dan.txt`, a
 guide in Vietnamese.
 
-1. Unzip it into a folder of its own, such as `Documents\vietype`. Not into Downloads: a .NET app
-   reads a `vietype.exe.config` from its own folder before its code runs, so the folder should
-   hold nothing else.
+1. Unzip it into a folder of its own, such as `Documents\vietype`, rather than running it straight
+   from Downloads.
 2. Check the file. In Command Prompt, run `certutil -hashfile vietype.exe SHA256` and compare the
    result with the hash on the Releases page. Stop if they differ.
 3. Double-click `vietype.exe`. The `.exe` has no code signature yet, so Windows SmartScreen says
@@ -33,10 +33,10 @@ Plain letters pass through untouched. The word resets on a click, an arrow key, 
 Ctrl, Alt or Win, and a change of window.
 
 - **English and Vietnamese detection.** At the end of each word, vietype scores the raw keys as an
-  English word and the Telex result as a Vietnamese syllable, using word frequencies from
+  English word and the Telex or VNI result as a Vietnamese syllable, using word frequencies from
   wordfreq and syllable pairs from Wiktionary. It also tracks the language of the line, so one
   `the` or `của` says a lot about the words that follow. `we should try bún chả` keeps the dish,
-  and `the buns are hot` stays English.
+  and `the buns are hot` stays English. Detection runs in both Telex and VNI.
 - **Tone marks only on real syllables.** `class` and `string` stay as typed, because they do not
   parse as a Vietnamese syllable. The tone moves as the word grows: `hoaf` gives `hòa`, and a
   following `n` gives `hoàn`.
@@ -57,7 +57,7 @@ came out wrong (0.131%). Plain Telex gets 9.8% of the same words wrong.
 
 ## Privacy
 
-This section is the privacy policy of vietype. `tests/source-rules.ps1` checks the points
+This section is the privacy policy of vietype. `rust/source-rules.ps1` checks the points
 about the network, files, the registry and the clipboard against the source each time
 `test.cmd` runs.
 
@@ -78,8 +78,8 @@ about the network, files, the registry and the clipboard against the source each
   `https://github.com/tuanopoly/vietype/releases` in your browser. The app downloads nothing
   and installs nothing.
 - The request runs in a second process, `vietype.exe --check-update`, which lives for a
-  moment and has no keyboard hook. `src/UpdateCheck.cs` is the only file with network code,
-  and a source rule pins its one request by a hash.
+  moment and has no keyboard hook. `rust/src/update_check.rs` is the only file with network code,
+  and `rust/source-rules.ps1` pins its two GitHub URLs.
 - The app counts four numbers a day and keeps them on the PC for 30 days: words finished,
   Shift-twice changes, Ctrl+Shift switches, and the times it put your typed keys back by
   itself. No key, no word and no program name is in them, and the app sends them nowhere.
@@ -87,8 +87,8 @@ about the network, files, the registry and the clipboard against the source each
   you want to help. The app writes to the clipboard only then and never reads it.
 - It reads no file, apart from checking that its start-up path exists, and it writes one: a
   crash report.
-- The crash report, `%LOCALAPPDATA%\vietype\crash.txt`, holds the type of the error, the methods
-  on its stack, the app and Windows versions, the time and how long the app ran. It never holds
+- The crash report, `%LOCALAPPDATA%\vietype\crash.txt`, holds the error kind, stack offsets,
+  the app and Windows versions, the time and how long the app ran. It never holds
   the text of an error or anything typed, and the app sends it nowhere.
 - Settings and the daily counts live under `HKCU\Software\vietype`, plus one start-up value
   while "Khởi động cùng Windows" is ticked. `reg delete HKCU\Software\vietype /f` removes all
@@ -96,9 +96,7 @@ about the network, files, the registry and the clipboard against the source each
 - It runs as the normal user and asks for no admin rights.
 
 A keyboard hook is also how keyloggers work. That is why every Vietnamese typing tool on Windows
-uses one, and why some antivirus engines flag new ones by heuristics. On VirusTotal, 7 of 69
-engines flag v0.6.0, all by heuristic or machine-learning scores; Microsoft Defender, Kaspersky
-and ESET find nothing.
+uses one, and why some antivirus engines flag new unsigned builds by heuristics.
 
 ## Known limits
 
@@ -113,30 +111,29 @@ and ESET find nothing.
   go through Telex like your own.
 - Windows 11 Notepad needs special handling, and a key typed very fast after an arrow or a dead
   key can still land in the wrong place.
-- vietype has been tested in Win32 boxes, Chrome, Edge, Firefox, Cốc Cốc, WebView2, Word, Excel,
-  Photoshop, VS Code, Windows Terminal and Notepad, and not in Zalo, Telegram, Slack, Discord or
-  Teams.
+- vietype has been tested in Win32 boxes, Chrome, Edge, WebView2, Word, Excel, Photoshop,
+  VS Code, Windows Terminal, classic console, VLC (Qt5), PySide6 (Qt6), WPF and Notepad, and
+  not in Zalo, Telegram, Slack, Discord or Teams.
 
-`tests/KnownLimitTests.cs` pins the lines that type wrong today.
+`rust/tests/vietype_tests.rs` pins the lines that type wrong today.
 
 ## Build and test
 
-`build.cmd` builds `build\vietype.exe` with the C# compiler that comes with .NET Framework 4.8,
-so you can build your own copy without installing anything.
+`build.cmd` builds `build\vietype.exe` from `rust\` with Rust (`stable-x86_64-pc-windows-gnu`,
+pinned in `rust\rust-toolchain.toml`) and zero external crates. Install Rust from
+[rustup.rs](https://rustup.rs) and run `rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal`.
 
 | Command | What it does |
 | --- | --- |
-| `build.cmd` | Builds `build\vietype.exe` |
-| `test.cmd` | The source rules and the engine, word logic, known-limit, property and password tests, about 8 seconds |
-| `test.cmd deep` | The same tests on far more random input, about 70 seconds |
-| `tests\hook-parts.cmd` | Calls single methods of the hook in a built `vietype.exe`. It sends no key |
-| `tests\live.ps1 capture`, `tray`, `real` | End-to-end tests that type into real windows. They take the keyboard and focus, so run them on an idle PC. `tests/real-window/README.md` lists the parts |
+| `build.cmd` | Builds `build\vietype.exe` from `rust\` |
+| `test.cmd` | Runs `rust\source-rules.ps1`, `tests\locked-rules.ps1`, and `cargo test --release` in `rust\` |
+| `tests\live.ps1 capture`, `tray`, `real`, `hookloss`, `crash`, `update` | End-to-end tests that drive real windows. They take the keyboard and focus, so run them on an idle PC. `tests/real-window/README.md` lists the parts |
 
 Comments in the code name items such as R1 or D2. They are ids from the maintainer's own plan and
 list of decisions, which stay private.
 
 The language tests are in `eval/`. `eval/m1/` holds the mixed Tatoeba set. Its locked half is
-scored once per release with `eval\run-locked.cmd`, and the tuning code never reads it.
+scored once per release, and the tuning code never reads it.
 
 ## Licence
 

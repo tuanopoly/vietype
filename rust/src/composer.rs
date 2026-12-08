@@ -1,0 +1,726 @@
+// The word-level typing logic, with no Win32 calls.
+
+use std::sync::Arc;
+
+use crate::engine::{self, InputMethod};
+use crate::features::ShortcutMap;
+use crate::lang_model::{self, LangContext, LangModel};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub backspaces: usize,
+    pub text: String,
+}
+
+impl Edit {
+    pub fn diff_chars(old_buf: &[char], new_buf: &[char]) -> Option<Self> {
+        let mut p = 0usize;
+        let min = old_buf.len().min(new_buf.len());
+        while p < min && old_buf[p] == new_buf[p] {
+            p += 1;
+        }
+        if p == old_buf.len() && p == new_buf.len() {
+            return None;
+        }
+        let text: String = new_buf[p..].iter().collect();
+        Some(Self {
+            backspaces: old_buf.len() - p,
+            text,
+        })
+    }
+
+    pub fn diff_chars_str(old_buf: &[char], new_text: &str) -> Option<Self> {
+        let new_chars: Vec<char> = new_text.chars().collect();
+        Self::diff_chars(old_buf, &new_chars)
+    }
+
+    pub fn diff_with_space(old_buf: &[char], new_buf: &[char]) -> Option<Self> {
+        let a_len = old_buf.len() + 1;
+        let b_len = new_buf.len() + 1;
+        let min = a_len.min(b_len);
+        let mut p = 0usize;
+        while p < min {
+            let ca = if p < old_buf.len() { old_buf[p] } else { ' ' };
+            let cb = if p < new_buf.len() { new_buf[p] } else { ' ' };
+            if ca != cb {
+                break;
+            }
+            p += 1;
+        }
+        if p == a_len && p == b_len {
+            return None;
+        }
+        let mut text = String::with_capacity(b_len - p);
+        for idx in p..b_len {
+            text.push(if idx < new_buf.len() { new_buf[idx] } else { ' ' });
+        }
+        Some(Self {
+            backspaces: a_len - p,
+            text,
+        })
+    }
+
+    pub fn diff_pair(
+        prev_old: &[char],
+        cur_old: &[char],
+        prev_new: &[char],
+        cur_new: &[char],
+    ) -> Option<Self> {
+        let a_len = prev_old.len() + 1 + cur_old.len();
+        let b_len = prev_new.len() + 1 + cur_new.len();
+        let min = a_len.min(b_len);
+        let mut p = 0usize;
+        while p < min {
+            let ca = if p < prev_old.len() {
+                prev_old[p]
+            } else if p == prev_old.len() {
+                ' '
+            } else {
+                cur_old[p - prev_old.len() - 1]
+            };
+            let cb = if p < prev_new.len() {
+                prev_new[p]
+            } else if p == prev_new.len() {
+                ' '
+            } else {
+                cur_new[p - prev_new.len() - 1]
+            };
+            if ca != cb {
+                break;
+            }
+            p += 1;
+        }
+        if p == a_len && p == b_len {
+            return None;
+        }
+        let mut text = String::with_capacity(b_len - p);
+        for idx in p..b_len {
+            let ch = if idx < prev_new.len() {
+                prev_new[idx]
+            } else if idx == prev_new.len() {
+                ' '
+            } else {
+                cur_new[idx - prev_new.len() - 1]
+            };
+            text.push(ch);
+        }
+        Some(Self {
+            backspaces: a_len - p,
+            text,
+        })
+    }
+}
+
+const SHOWN_MARGIN: f64 = 2.5;
+const ABBREVIATION_VI: f64 = 3.0;
+const ABBREVIATION_EN: f64 = 3.0;
+const NEUTRAL_SHORT_FORMS: bool = true;
+const STROKE_EN: f64 = 2.0;
+const SPLIT_PENALTY: f64 = 2.0;
+const MAX_KEYS: usize = 64;
+
+pub struct Composer {
+    pub method: InputMethod,
+    pub new_style: bool,
+    pub auto_detect: bool,
+    pub shortcuts_enabled: bool,
+    pub shortcuts: Option<ShortcutMap>,
+    pub model: Option<Arc<LangModel>>,
+
+    word_buf: Vec<char>,
+    raw_buf: Vec<char>,
+    next_buf: Vec<char>,
+    telex_buf: Vec<char>,
+
+    edited: bool,
+    forced: bool,
+    pinned: bool,
+    literal: bool,
+    dropped: bool,
+    glued: bool,
+
+    last_out_buf: Vec<char>,
+    last_keys_buf: Vec<char>,
+    last_telex_buf: Vec<char>,
+    last_telex_vi_id: i32,
+    last_telex_model: Option<Arc<LangModel>>,
+    last_choice: bool,
+    last_fixable: bool,
+    last_locked: bool,
+
+    ctx: LangContext,
+
+    pub words_ended: i32,
+    pub flips: i32,
+    pub restores: i32,
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn scrub_vec(v: &mut Vec<char>) {
+    v.fill('\0');
+    v.clear();
+}
+
+impl Composer {
+    pub fn new() -> Self {
+        Self {
+            method: InputMethod::Telex,
+            new_style: false,
+            auto_detect: true,
+            shortcuts_enabled: true,
+            shortcuts: None,
+            model: None,
+
+            word_buf: Vec::with_capacity(MAX_KEYS + 4),
+            raw_buf: Vec::with_capacity(MAX_KEYS + 4),
+            next_buf: Vec::with_capacity(MAX_KEYS + 4),
+            telex_buf: Vec::with_capacity(MAX_KEYS + 4),
+
+            edited: false,
+            forced: false,
+            pinned: false,
+            literal: false,
+            dropped: false,
+            glued: false,
+
+            last_out_buf: Vec::with_capacity(MAX_KEYS + 4),
+            last_keys_buf: Vec::with_capacity(MAX_KEYS + 4),
+            last_telex_buf: Vec::with_capacity(MAX_KEYS + 4),
+            last_telex_vi_id: -2,
+            last_telex_model: None,
+            last_choice: false,
+            last_fixable: false,
+            last_locked: false,
+
+            ctx: LangContext::new(),
+
+            words_ended: 0,
+            flips: 0,
+            restores: 0,
+        }
+    }
+
+    pub fn word_length(&self) -> usize {
+        self.word_buf.len()
+    }
+
+    pub fn word(&self) -> String {
+        self.word_buf.iter().collect()
+    }
+
+    pub fn reset(&mut self) {
+        self.clear_word();
+        self.forget_last();
+        self.glued = false;
+        self.ctx.reset();
+    }
+
+    fn clear_word(&mut self) {
+        self.edited = false;
+        self.forced = false;
+        self.pinned = false;
+        self.literal = false;
+        self.dropped = false;
+        scrub_vec(&mut self.word_buf);
+        scrub_vec(&mut self.raw_buf);
+        scrub_vec(&mut self.next_buf);
+        scrub_vec(&mut self.telex_buf);
+        engine::scrub();
+        lang_model::scrub();
+    }
+
+    fn forget_last(&mut self) {
+        self.last_telex_vi_id = -2;
+        self.last_telex_model = None;
+        self.last_choice = false;
+        self.last_fixable = false;
+        self.last_locked = false;
+        scrub_vec(&mut self.last_out_buf);
+        scrub_vec(&mut self.last_keys_buf);
+        scrub_vec(&mut self.last_telex_buf);
+        lang_model::scrub();
+    }
+
+    pub fn letter(&mut self, ch: char) -> Option<Edit> {
+        if self.dropped {
+            return None;
+        }
+        if self.raw_buf.len() >= MAX_KEYS {
+            self.clear_word();
+            self.forget_last();
+            self.dropped = true;
+            return None;
+        }
+        self.raw_buf.push(ch);
+        if self.forced || self.literal {
+            self.word_buf.push(ch);
+            return None;
+        }
+        let check_can_start = self.auto_detect && !self.edited && !self.pinned;
+        let step = engine::process_step(
+            &self.word_buf,
+            ch,
+            self.method,
+            self.new_style,
+            check_can_start,
+            &mut self.next_buf,
+        );
+        let mut unchanged_append = step.unchanged_append;
+
+        if check_can_start && step.has_vowel && !step.can_start {
+            self.literal = true;
+            if step.has_marks {
+                self.next_buf.clear();
+                self.next_buf.extend_from_slice(&self.raw_buf);
+                unchanged_append = self.next_buf.len() == self.word_buf.len() + 1
+                    && self.next_buf[self.word_buf.len()] == ch
+                    && self.next_buf[..self.word_buf.len()] == self.word_buf[..];
+                if !unchanged_append {
+                    self.restores = self.restores.wrapping_add(1);
+                }
+            }
+        }
+
+        if unchanged_append {
+            self.word_buf.push(ch);
+            return None;
+        }
+
+        let edit = Edit::diff_chars(&self.word_buf, &self.next_buf);
+        self.word_buf.clear();
+        self.word_buf.extend_from_slice(&self.next_buf);
+        edit
+    }
+
+    pub fn backspace(&mut self) -> Option<Edit> {
+        if self.word_buf.is_empty() {
+            self.forget_last();
+            return None;
+        }
+        if self.literal && !self.edited && self.word_buf == self.raw_buf && self.word_buf.len() > 1 {
+            let keys_len = self.raw_buf.len() - 1;
+            engine::fold_into(
+                &self.raw_buf[..keys_len],
+                self.method,
+                self.new_style,
+                &mut self.next_buf,
+            );
+            if !engine::has_vowel_chars(&self.next_buf)
+                || engine::can_start_vietnamese(&self.next_buf)
+            {
+                let edit = Edit::diff_chars(&self.word_buf, &self.next_buf);
+                self.literal = false;
+                self.raw_buf.truncate(keys_len);
+                self.word_buf.clear();
+                self.word_buf.extend_from_slice(&self.next_buf);
+                return match edit {
+                    Some(ref e) if e.backspaces == 1 && e.text.is_empty() => None,
+                    other => other,
+                };
+            }
+            self.raw_buf.truncate(keys_len);
+            self.word_buf.truncate(keys_len);
+            return None;
+        }
+        self.word_buf.pop();
+        if self.word_buf.is_empty() {
+            self.clear_word();
+        } else {
+            self.edited = true;
+            self.literal = false;
+        }
+        None
+    }
+
+    pub fn word_end(&mut self, sep: char) -> Option<Edit> {
+        let punct = sep == '.' || sep == '#' || sep == '\'';
+        let was_glued = self.glued;
+        self.glued = punct && (!self.word_buf.is_empty() || self.dropped || self.glued);
+        if self.word_buf.is_empty() {
+            self.dropped = false;
+            self.forget_last();
+            if sep == '\n' || sep == '\t' {
+                self.ctx.reset();
+            }
+            return None;
+        }
+
+        let mut use_telex_buf = false;
+        if self.forced || self.literal {
+            engine::fold_into(&self.raw_buf, self.method, self.new_style, &mut self.telex_buf);
+            use_telex_buf = true;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BufKind {
+            Word,
+            Raw,
+            Telex,
+        }
+
+        let mut english_src = BufKind::Raw;
+        let mut output_src = BufKind::Word;
+        let mut output_str: Option<String> = None;
+        let mut prev_new_is_vi: Option<bool> = None;
+        let mut has_undo = false;
+        let mut cur_telex_vi_id = -2i32;
+        let model = self.model.clone();
+
+        let expansion = if was_glued || self.forced || sep == '#' || sep == '\'' {
+            None
+        } else {
+            self.find_shortcut()
+        };
+
+        if let Some(ref exp) = expansion {
+            output_str = Some(exp.clone());
+            let last_idx = exp.rfind(' ').map(|i| i + 1).unwrap_or(0);
+            self.telex_buf.clear();
+            self.telex_buf.extend(exp[last_idx..].chars());
+            use_telex_buf = true;
+            if let Some(ref m) = model {
+                let _ = self.ctx.step(m.emit_en(&self.telex_buf), {
+                    let mut ig = -2;
+                    m.emit_vi(&self.telex_buf, &mut ig)
+                });
+            }
+        } else if self.edited || !self.auto_detect {
+            if let Some(ref m) = model {
+                let mut ig = -2;
+                let _ = self.ctx.step(m.emit_en(&self.word_buf), m.emit_vi(&self.word_buf, &mut ig));
+            }
+        } else if self.forced {
+            let _ = self.ctx.step(7.0, lang_model::INVALID);
+        } else if self.pinned {
+            let _ = self.ctx.step(lang_model::INVALID, 7.0);
+        } else if model.is_none() {
+            if !engine::is_valid_vietnamese(&self.word_buf) {
+                output_src = BufKind::Raw;
+            }
+        } else if let Some(ref m) = model {
+            let prev_vi: Option<bool>;
+            if sep == '\'' && is_not_stem(&self.raw_buf) {
+                let (_, pv) = self.ctx.step(7.0, lang_model::INVALID);
+                prev_vi = pv;
+                output_src = BufKind::Raw;
+            } else if engine::has_marks_chars(&self.word_buf)
+                && !engine::has_vowel_chars(&self.word_buf)
+            {
+                let en_s = STROKE_EN.max(m.emit_en(&self.raw_buf));
+                let vi_s = ABBREVIATION_VI.max(m.vi_score(&self.word_buf));
+                let (vi, pv) = self.ctx.step(en_s, vi_s);
+                prev_vi = pv;
+                output_src = if vi { BufKind::Word } else { BufKind::Raw };
+            } else {
+                if self.word_buf != self.raw_buf
+                    && !engine::has_marks_chars(&self.word_buf)
+                    && (self.method == InputMethod::Vni
+                        || prefer_shown(m, &self.word_buf, &self.raw_buf))
+                {
+                    english_src = BufKind::Word;
+                    has_undo = true;
+                }
+                let telex_slice: &[char] = if use_telex_buf {
+                    &self.telex_buf
+                } else {
+                    &self.word_buf
+                };
+                let english_slice: &[char] = match english_src {
+                    BufKind::Word => &self.word_buf,
+                    BufKind::Raw => &self.raw_buf,
+                    BufKind::Telex => &self.telex_buf,
+                };
+                let choice = english_slice != telex_slice;
+                if !choice && NEUTRAL_SHORT_FORMS && !engine::has_vowel_chars(english_slice) {
+                    prev_vi = None;
+                    output_src = english_src;
+                } else {
+                    let mut en = m.emit_en(english_slice);
+                    if choice && !engine::has_vowel_chars(english_slice) {
+                        en = en.max(ABBREVIATION_EN);
+                    }
+                    let mut vi_score = m.emit_vi(telex_slice, &mut cur_telex_vi_id);
+                    if choice
+                        && vi_score > lang_model::INVALID
+                        && self.method == InputMethod::Telex
+                        && split_double(&self.raw_buf, telex_slice)
+                    {
+                        vi_score -= SPLIT_PENALTY;
+                    }
+                    let mut prev_id = match self.last_telex_model {
+                        Some(ref lm) if Arc::ptr_eq(lm, m) => self.last_telex_vi_id,
+                        _ => -2,
+                    };
+                    let pair = if self.last_fixable
+                        && m.is_pair_with_ids(
+                            &self.last_telex_buf,
+                            &mut prev_id,
+                            telex_slice,
+                            &mut cur_telex_vi_id,
+                        ) {
+                        lang_model::PAIR_BONUS
+                    } else {
+                        0.0
+                    };
+                    let (vi, pv) = self.ctx.step_with_bonus(en, vi_score, pair);
+                    prev_vi = pv;
+                    output_src = if vi {
+                        if use_telex_buf { BufKind::Telex } else { BufKind::Word }
+                    } else {
+                        english_src
+                    };
+                }
+            }
+            if let Some(pvi) = prev_vi {
+                if self.last_fixable && self.last_choice && !self.last_locked {
+                    let p_slice = if pvi {
+                        &self.last_telex_buf
+                    } else {
+                        &self.last_keys_buf
+                    };
+                    if p_slice != &self.last_out_buf {
+                        prev_new_is_vi = Some(pvi);
+                    }
+                }
+            }
+        }
+
+        self.words_ended = self.words_ended.wrapping_add(1);
+        if output_str.is_none() && output_src == BufKind::Raw && self.word_buf != self.raw_buf {
+            self.restores = self.restores.wrapping_add(1);
+        }
+        if prev_new_is_vi == Some(false) {
+            self.restores = self.restores.wrapping_add(1);
+        }
+
+        let output_slice: &[char] = match output_src {
+            BufKind::Word => &self.word_buf,
+            BufKind::Raw => &self.raw_buf,
+            BufKind::Telex => &self.telex_buf,
+        };
+
+        let edit = if let Some(ref s) = output_str {
+            Edit::diff_chars_str(&self.word_buf, s)
+        } else if let Some(pvi) = prev_new_is_vi {
+            let prev_new = if pvi {
+                &self.last_telex_buf
+            } else {
+                &self.last_keys_buf
+            };
+            Edit::diff_pair(&self.last_out_buf, &self.word_buf, prev_new, output_slice)
+        } else {
+            Edit::diff_chars(&self.word_buf, output_slice)
+        };
+
+        if sep == ' ' {
+            if let Some(ref s) = output_str {
+                scrub_vec(&mut self.last_out_buf);
+                self.last_out_buf.extend(s.chars());
+            } else {
+                let tmp: Vec<char> = output_slice.to_vec();
+                scrub_vec(&mut self.last_out_buf);
+                self.last_out_buf.extend_from_slice(&tmp);
+            }
+
+            let eng_copy: Vec<char> = match english_src {
+                BufKind::Word => self.word_buf.clone(),
+                BufKind::Raw => self.raw_buf.clone(),
+                BufKind::Telex => self.telex_buf.clone(),
+            };
+            let telex_copy: Vec<char> = if use_telex_buf {
+                self.telex_buf.clone()
+            } else {
+                self.word_buf.clone()
+            };
+
+            scrub_vec(&mut self.last_keys_buf);
+            self.last_keys_buf.extend_from_slice(&eng_copy);
+            scrub_vec(&mut self.last_telex_buf);
+            self.last_telex_buf.extend_from_slice(&telex_copy);
+            self.last_telex_vi_id = cur_telex_vi_id;
+            self.last_telex_model = model;
+            self.last_choice = expansion.is_none() && !self.edited && eng_copy != telex_copy;
+            self.last_fixable = true;
+            self.last_locked = false;
+
+            let out_differs_from_raw = output_str.is_some() || self.last_out_buf != self.raw_buf;
+            if has_undo && out_differs_from_raw {
+                scrub_vec(&mut self.last_keys_buf);
+                self.last_keys_buf.extend_from_slice(&self.raw_buf);
+                let lo = self.last_out_buf.clone();
+                scrub_vec(&mut self.last_telex_buf);
+                self.last_telex_buf.extend_from_slice(&lo);
+                self.last_telex_vi_id = -2;
+                self.last_telex_model = None;
+                self.last_choice = true;
+                self.last_locked = true;
+            }
+        } else {
+            self.forget_last();
+        }
+        if sep == '\n' || sep == '\t' {
+            self.ctx.reset();
+        }
+        self.clear_word();
+        edit
+    }
+
+    pub fn flip(&mut self) -> Option<Edit> {
+        if !self.word_buf.is_empty() {
+            if self.edited {
+                return None;
+            }
+            let keys = (self.forced || self.literal) && self.word_buf == self.raw_buf;
+            if keys {
+                engine::fold_into(&self.raw_buf, self.method, self.new_style, &mut self.telex_buf);
+                if self.telex_buf == self.raw_buf {
+                    return None;
+                }
+                let e = Edit::diff_chars(&self.word_buf, &self.telex_buf);
+                self.word_buf.clear();
+                self.word_buf.extend_from_slice(&self.telex_buf);
+                self.pinned = true;
+                self.forced = false;
+                self.literal = false;
+                if e.is_some() {
+                    self.flips = self.flips.wrapping_add(1);
+                }
+                return e;
+            } else {
+                if self.word_buf == self.raw_buf {
+                    return None;
+                }
+                let e = Edit::diff_chars(&self.word_buf, &self.raw_buf);
+                self.word_buf.clear();
+                self.word_buf.extend_from_slice(&self.raw_buf);
+                self.pinned = false;
+                self.forced = true;
+                self.literal = false;
+                if e.is_some() {
+                    self.flips = self.flips.wrapping_add(1);
+                }
+                return e;
+            }
+        }
+        if self.last_fixable && self.last_choice {
+            let show_keys = self.last_out_buf == self.last_telex_buf;
+            let target = if show_keys {
+                self.last_keys_buf.clone()
+            } else {
+                self.last_telex_buf.clone()
+            };
+            let e = Edit::diff_with_space(&self.last_out_buf, &target);
+            scrub_vec(&mut self.last_out_buf);
+            self.last_out_buf.extend_from_slice(&target);
+            self.last_locked = true;
+            if e.is_some() {
+                self.flips = self.flips.wrapping_add(1);
+            }
+            return e;
+        }
+        None
+    }
+
+    fn find_shortcut(&self) -> Option<String> {
+        if !self.shortcuts_enabled {
+            return None;
+        }
+        let map = self.shortcuts.as_ref()?;
+        if map.is_empty() {
+            return None;
+        }
+        let key_slice = if self.edited {
+            &self.word_buf
+        } else {
+            &self.raw_buf
+        };
+        if key_slice.is_empty() {
+            return None;
+        }
+        map.get_chars(key_slice)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string())
+    }
+}
+
+fn split_double(keys: &[char], telex: &[char]) -> bool {
+    for &c in telex {
+        let row = engine::vowel_row(c);
+        let target = match row {
+            2 => 'a',
+            4 => 'e',
+            7 => 'o',
+            _ => continue,
+        };
+        if !has_double_ascii(keys, target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_double_ascii(keys: &[char], lower_target: char) -> bool {
+    let upper_target = lower_target.to_ascii_uppercase();
+    for w in keys.windows(2) {
+        if (w[0] == lower_target || w[0] == upper_target)
+            && (w[1] == lower_target || w[1] == upper_target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn prefer_shown(m: &LangModel, shown: &[char], keys: &[char]) -> bool {
+    m.knows_en(shown) && m.emit_en(shown) - m.emit_en(keys) >= SHOWN_MARGIN
+}
+
+fn is_not_stem(buf: &[char]) -> bool {
+    let len = buf.len();
+    if !(3..=7).contains(&len) {
+        return false;
+    }
+    let last = buf[len - 1];
+    if last != 'n' && last != 'N' {
+        return false;
+    }
+    match len {
+        3 => {
+            eq_ignore_ascii(buf, "isn")
+                || eq_ignore_ascii(buf, "don")
+                || eq_ignore_ascii(buf, "won")
+                || eq_ignore_ascii(buf, "ain")
+        }
+        4 => {
+            eq_ignore_ascii(buf, "aren")
+                || eq_ignore_ascii(buf, "wasn")
+                || eq_ignore_ascii(buf, "hasn")
+                || eq_ignore_ascii(buf, "hadn")
+                || eq_ignore_ascii(buf, "didn")
+        }
+        5 => {
+            eq_ignore_ascii(buf, "weren")
+                || eq_ignore_ascii(buf, "haven")
+                || eq_ignore_ascii(buf, "doesn")
+                || eq_ignore_ascii(buf, "mustn")
+                || eq_ignore_ascii(buf, "needn")
+        }
+        6 => {
+            eq_ignore_ascii(buf, "wouldn")
+                || eq_ignore_ascii(buf, "couldn")
+                || eq_ignore_ascii(buf, "mightn")
+        }
+        _ => eq_ignore_ascii(buf, "shouldn"),
+    }
+}
+
+fn eq_ignore_ascii(buf: &[char], lower: &str) -> bool {
+    buf.iter()
+        .zip(lower.bytes())
+        .all(|(&c, b)| c.is_ascii() && c.to_ascii_lowercase() as u8 == b)
+}

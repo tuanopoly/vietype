@@ -1,4 +1,4 @@
-﻿vietype 0.6.0: gõ tiếng Việt bằng Telex hoặc VNI
+﻿vietype 0.7.0: gõ tiếng Việt bằng Telex hoặc VNI
 
 CÀI ĐẶT
 1. Chỉ tải vietype từ trang chính thức: github.com/tuanopoly/vietype/releases. Nếu một
@@ -17,8 +17,7 @@ vietype chưa có chữ ký số, nên lần đầu mở, Windows có thể ch�
   file có an toàn hay không, nên hãy làm mục KIỂM TRA FILE trước.
 - Thông báo "Smart App Control blocked an app that may be unsafe", không có nút nào để chạy
   tiếp: máy bạn đang bật Smart App Control, và nó không cho chạy chương trình chưa có chữ
-  ký số. vietype đang xin chữ ký số miễn phí dành cho phần mềm mã nguồn mở. Khi có, bản mới
-  sẽ chạy được trên máy bạn. Cho tới lúc đó, cách duy nhất là tắt Smart App Control trong
+  ký số. vietype chưa có chữ ký số nên chưa chạy được khi bật tính năng này. Cách duy nhất là tắt Smart App Control trong
   Settings > Privacy & security > Windows Security > App & browser control. Việc này bỏ
   một lớp bảo vệ của cả máy, và Windows có thể không cho bật lại nếu không cài lại
   Windows. Hãy đọc kỹ lời cảnh báo của Windows, và đừng tắt chỉ vì vietype nếu bạn không

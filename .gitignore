@@ -3,3 +3,4 @@ scratch/
 .venv/
 final/
 __pycache__/
+rust/target/

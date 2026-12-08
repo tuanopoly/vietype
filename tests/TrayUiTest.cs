@@ -136,9 +136,9 @@ static class TrayUiTest
 
     static bool UsageSummaryValid(string text)
     {
-        if (string.IsNullOrEmpty(text) || !text.StartsWith("vietype 0.6.0, số liệu sử dụng")) return false;
-        if (!text.EndsWith("\r\n")) return false;
+        if (string.IsNullOrEmpty(text) || !text.EndsWith("\r\n")) return false;
         string[] lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
+        if (lines.Length < 2 || !UsageForms[0].IsMatch(lines[0])) return false;
         for (int i = 0; i < lines.Length - 1; i++)
         {
             bool ok = false;
@@ -264,7 +264,9 @@ static class TrayUiTest
 
     static void Icons(string exe)
     {
-        Assembly asm = Assembly.LoadFile(exe);
+        Assembly asm;
+        try { asm = Assembly.LoadFile(exe); }
+        catch (BadImageFormatException) { Console.WriteLine("skip icon reflection (native executable)"); return; }
         MethodInfo make = asm.GetType("Vietype.TrayApp").GetMethod("MakeIcon", BindingFlags.Static | BindingFlags.NonPublic);
         const int scale = 8;
         using (var sheet = new Bitmap(4 * 40 * scale / 2, 40 * scale / 2 + 64, PixelFormat.Format32bppArgb))

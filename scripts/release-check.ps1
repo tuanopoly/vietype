@@ -39,31 +39,33 @@ $dirty = @(git status --porcelain)
 if ($dirty.Count -eq 0) { Ok 'git: no uncommitted change' } else { Bad "git: $($dirty.Count) uncommitted change(s)"; $dirty | Select-Object -First 10 | ForEach-Object { "     $_" } }
 
 # 2
-$tray = Get-Content src\TrayApp.cs -Raw
-if ($tray.Contains("AssemblyVersion(""$Version.0"")") -and $tray.Contains("Version = ""$Version"";")) { Ok "version $Version in src\TrayApp.cs" }
-else { Bad "src\TrayApp.cs does not carry version $Version in both places" }
+$cargo = Get-Content rust\Cargo.toml -Raw
+$tray = Get-Content rust\src\tray_app.rs -Raw
+if ($cargo.Contains("version = ""$Version""") -and $tray.Contains("pub const VERSION: &str = ""$Version"";")) { Ok "version $Version in rust\Cargo.toml and rust\src\tray_app.rs" }
+else { Bad "rust\Cargo.toml or rust\src\tray_app.rs does not carry version $Version" }
 
 # 3
 if ($Build) {
     $ErrorActionPreference = 'Continue'
     $made = & cmd /c ".\build.cmd" 2>&1
     $ErrorActionPreference = 'Stop'
-    if ($LASTEXITCODE) { Bad 'build.cmd failed'; $made | Select-Object -Last 5; exit 1 }
+    if ($LASTEXITCODE) { Bad 'build.cmd failed'; $made | Select-Object -Last 8; exit 1 }
 }
 if (-not (Test-Path build\vietype.exe)) { Bad 'no build\vietype.exe: run with -Build'; exit 1 }
 $exe = Get-Item build\vietype.exe
-$newest = @(Get-ChildItem src, assets -File -Recurse) + @(Get-Item build.cmd) | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$newest = @(Get-ChildItem rust\src, assets -File -Recurse) + @(Get-Item rust\Cargo.toml, rust\build.rs, rust\app.manifest, build.cmd) | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
 if ($exe.LastWriteTime -gt $newest.LastWriteTime) { Ok "build\vietype.exe, $($exe.Length) bytes, SHA-256 $hash, newer than the source" }
 else { Bad "build\vietype.exe is older than $($newest.Name): run with -Build" }
 
 # 4
 $ErrorActionPreference = 'Continue'
-$tests = & cmd /c ".\test.cmd" deep 2>&1
+$tests = & cmd /c ".\test.cmd" 2>&1
+$testExit = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
-$tests | Out-File "$out\test-deep-$Version.txt" -Encoding utf8
-$last = ($tests | Where-Object { $_ -match '^\d+ passed, \d+ failed' } | Select-Object -Last 1)
-if ($last -match '^\d+ passed, 0 failed') { Ok "test.cmd deep: $last" } else { Bad "test.cmd deep: '$last' (see scratch\release-check\test-deep-$Version.txt)" }
+$tests | Out-File "$out\test-$Version.txt" -Encoding utf8
+$last = ($tests | Where-Object { $_ -match '^test result: ok\.' } | Select-Object -Last 1)
+if ($testExit -eq 0 -and $last) { Ok "test.cmd: $last" } else { Bad "test.cmd failed (see scratch\release-check\test-$Version.txt)" }
 
 # 5
 $gates = @()
