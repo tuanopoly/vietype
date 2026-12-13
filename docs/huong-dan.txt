@@ -1,4 +1,4 @@
-﻿vietype 0.8.1: gõ tiếng Việt bằng Telex hoặc VNI
+﻿vietype 0.9.0: gõ tiếng Việt bằng Telex hoặc VNI
 
 CÀI ĐẶT
 1. Chỉ tải vietype từ trang chính thức: github.com/tuanopoly/vietype/releases. Nếu một
@@ -33,7 +33,8 @@ một tin nhắn riêng hay đọc qua điện thoại. Chỉ chạy khi chính 
 
 BẬT VÀ TẮT
 - Bấm Ctrl+Shift rồi thả ra, hoặc bấm vào biểu tượng: đổi giữa tiếng Việt (V đỏ)
-  và tiếng Anh (E xám).
+  và tiếng Anh (E xám). Muốn dùng Alt+Z thay cho Ctrl+Shift: bấm chuột phải, chọn
+  "Phím bật/tắt tiếng Việt" rồi chọn "Alt+Z".
 - Bấm chuột phải vào biểu tượng để chọn Telex hay VNI, kiểu đặt dấu, bật hoặc tắt
   từng tính năng, sửa bảng gõ tắt, khởi động cùng Windows, hoặc thoát.
 
@@ -59,10 +60,14 @@ TÍNH NĂNG
   Với nhóm cuối cùng, bạn thấy đúng phím đã gõ cho tới khi bấm dấu cách, rồi chữ mới đổi.
   Muốn tắt tự nhận tiếng: bấm chuột phải vào biểu tượng và bỏ chọn "Tự nhận tiếng Anh và
   tiếng Việt".
+- Từ luôn giữ tiếng Anh: nếu vietype hay đổi nhầm một từ tiếng Anh bạn dùng nhiều (ví dụ
+  hair thành hải), bấm chuột phải, chọn "Từ luôn giữ tiếng Anh...", gõ mỗi dòng một từ rồi
+  bấm "Lưu". Gõ xong một từ trong danh sách, vietype giữ đúng phím bạn gõ, và các chữ tiếng
+  Việt quanh nó vẫn là tiếng Việt. Danh sách chứa được nhiều nhất 500 từ.
 - Bấm Shift hai lần để đổi chữ vừa gõ (bật sẵn): nếu vietype đoán sai, bấm nhanh Shift
   hai lần. Chữ đang gõ, hoặc chữ vừa gõ xong ngay trước dấu cách, đổi qua lại giữa bản
-  tiếng Việt và đúng phím bạn đã gõ (hair <-> hải). Muốn tắt: bỏ chọn "Bấm Shift hai lần
-  để đổi chữ vừa gõ".
+  tiếng Việt và đúng phím bạn đã gõ (hair <-> hải). Muốn dùng Ctrl thay cho Shift, hoặc
+  muốn tắt: bấm chuột phải, chọn "Phím đổi chữ vừa gõ" rồi chọn "Ctrl hai lần" hoặc "Tắt".
 - Nhớ bật/tắt theo từng ứng dụng (bật sẵn): vietype nhớ trạng thái bật hay tắt tiếng Việt
   theo tên file .exe của từng chương trình (ví dụ: Code.exe, Messenger.exe) khi bạn đổi
   bằng Ctrl+Shift hoặc bấm vào biểu tượng. Chương trình chưa từng đổi sẽ giữ trạng thái
@@ -73,8 +78,20 @@ TÍNH NĂNG
   có sẵn:
     ko -> không     dc -> được      vn -> Việt Nam
     ng -> người     bn -> bạn       mn -> mọi người
+  Chữ thay thế theo kiểu hoa thường của chữ bạn gõ: ko -> không, Ko -> Không,
+  KO -> KHÔNG.
   Muốn thêm, sửa hoặc xóa: bấm chuột phải, chọn "Sửa gõ tắt...", sửa xong thì bấm "Lưu".
   Bảng gõ tắt chứa được nhiều nhất 500 dòng. Muốn tắt: bỏ chọn "Gõ tắt".
+  Trong "Sửa gõ tắt...":
+    "Khôi phục mặc định" đưa bảng về 6 gõ tắt có sẵn.
+    "Nhập từ file..." thêm gõ tắt từ một file .txt (mỗi dòng dạng: vn = Việt Nam) hoặc
+    file .reg, kể cả file xuất từ vietype trên Mac. Gõ tắt trùng chữ viết tắt được thay
+    bằng bản trong file.
+    "Xuất ra file..." lưu bảng gõ tắt thành file .txt (dùng được cho vietype trên Windows
+    và Mac) hoặc file .reg.
+  Bảng chỉ đổi hẳn khi bạn bấm "Lưu".
+- Gõ tắt cả khi tắt tiếng Việt (tắt sẵn): khi chọn mục này, gõ tắt vẫn chạy lúc bạn đang
+  gõ tiếng Anh (E xám). Các phím khác vẫn giữ nguyên như khi tắt tiếng Việt.
 
 TELEX
   s sắc   f huyền   r hỏi   x ngã   j nặng   z bỏ dấu
@@ -150,7 +167,10 @@ QUYỀN RIÊNG TƯ
 - Có một trường hợp vietype không kịp ghi báo cáo: khi nó bị đóng đột ngột mà không hiện
   thông báo nào. Lúc đó Windows tự xử lý lỗi theo cài đặt của máy và có thể giữ một bản sao
   bộ nhớ của vietype, trong đó có thể có chữ đang gõ dở.
-- Cài đặt nằm trong registry ở HKCU\Software\vietype: các tùy chọn chung, trạng thái
+- vietype chỉ đọc hoặc ghi một file khi bạn bấm "Nhập từ file..." hay "Xuất ra file..."
+  trong "Sửa gõ tắt..." và tự chọn file đó. Ngoài ra nó chỉ ghi file báo cáo lỗi ở trên.
+- Cài đặt nằm trong registry ở HKCU\Software\vietype: các tùy chọn chung (kể cả danh sách
+  từ luôn giữ tiếng Anh), trạng thái
   bật/tắt theo tên file .exe (không bao giờ lưu tiêu đề cửa sổ) trong mục con Apps,
   bảng gõ tắt trong mục con Shortcuts, và số liệu sử dụng trong mục con Usage. Danh sách
   tên file .exe vẫn còn sau khi bạn tắt "Nhớ bật/tắt theo từng ứng dụng"; muốn xóa thì làm

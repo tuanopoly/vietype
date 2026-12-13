@@ -1,8 +1,9 @@
 # Checks the privacy promises in README.md against the Rust source in rust\src\.
 # Mirrors tests\source-rules.ps1:
 #  1. Network code only inside update_check.rs::fetch(), only the two GitHub URLs.
-#  2. No file access, apart from saved startup path Exists() in tray_app.rs and
-#     crash_report.rs writing crash.txt.
+#  2. No file access, apart from saved startup path Exists() in tray_app.rs,
+#     crash_report.rs writing crash.txt, and shortcuts_dialog.rs reading or writing the
+#     one file the user picked in the open or save box (Nhập từ file / Xuất ra file).
 #  3. No window titles are read (GetWindowText / WM_GETTEXT).
 #  4. Registry: only HKEY_CURRENT_USER, only the five keys and allowed value names.
 #  5. Crash report holds no panic message text and touches no typing module.
@@ -65,8 +66,29 @@ if (-not $uFile) {
 }
 
 # Rule 2: No file access outside crash_report.rs and Path::new(trimmed).exists()
+# The one exception: shortcuts_dialog.rs has exactly these two lines, each on the path that
+# GetOpenFileNameW or GetSaveFileNameW just gave back.
 $fileApi = '\bfs::|std::fs|File::|OpenOptions|CreateFile|WriteFile|ReadFile'
-$files | Where-Object { $_.Name -ne 'crash_report.rs' } | Select-String -Pattern $fileApi | ForEach-Object { Fail 'no-file-access' $_ }
+$pickedIo = @(
+    'let bytes = match std::fs::read(&path) {',
+    'match std::fs::write(&path, &bytes) {'
+)
+$pickedSeen = @{}
+$files | Where-Object { $_.Name -ne 'crash_report.rs' } | Select-String -Pattern $fileApi | ForEach-Object {
+    $line = $_.Line.Trim()
+    if ((Split-Path $_.Path -Leaf) -eq 'shortcuts_dialog.rs' -and $pickedIo -contains $line -and -not $pickedSeen.ContainsKey($line)) {
+        $pickedSeen[$line] = $true
+    } else {
+        Fail 'no-file-access' $_
+    }
+}
+$sdFile = $files | Where-Object { $_.Name -eq 'shortcuts_dialog.rs' }
+if ($pickedSeen.Count -gt 0) {
+    $sdText = Strip-Comments ([System.IO.File]::ReadAllText($sdFile.FullName))
+    if ($sdText -notmatch 'win32::GetOpenFileNameW\(' -or $sdText -notmatch 'win32::GetSaveFileNameW\(') {
+        FailMsg 'no-file-access' 'shortcuts_dialog.rs reads or writes a file but has no open or save box'
+    }
+}
 
 # Rule 3: No window titles read
 $files | Select-String -Pattern 'GetWindowText|WM_GETTEXT\b' | ForEach-Object { Fail 'no-window-title' $_ }

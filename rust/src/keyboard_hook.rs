@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::composer::{Composer, Edit};
 use crate::crash_report::{self, ErrorInfo};
 use crate::engine::InputMethod;
-use crate::features::{self, HookWatch, ShortcutMap};
+use crate::features::{self, FlipKeyMode, HookWatch, ShortcutMap, ToggleHotkey, WordList};
 use crate::lang_model::LangModel;
 use crate::password_watch::PasswordWatch;
 use crate::win32::{self, HHOOK, HKL, HWND, INPUT, KBDLLHOOKSTRUCT, LPARAM, LRESULT, WPARAM};
@@ -52,7 +52,9 @@ pub fn unhook_global() {
 pub struct KeyboardHook {
     pub enabled: bool,
     pub paused: bool,
-    pub flip_key_enabled: bool,
+    pub flip_mode: FlipKeyMode,
+    pub toggle_hotkey: ToggleHotkey,
+    pub shortcuts_in_english: bool,
     pub password_check: bool,
     pub composer: Composer,
 
@@ -76,6 +78,9 @@ pub struct KeyboardHook {
     combo_dirty: bool,
     shift_tap_clean: bool,
     last_shift_tap: u32,
+    ctrl_tap_clean: bool,
+    last_ctrl_tap: u32,
+    alt_z_down: bool,
 
     input_buf: Vec<INPUT>,
     key_state: [u8; 256],
@@ -108,7 +113,9 @@ impl KeyboardHook {
         Self {
             enabled: true,
             paused: false,
-            flip_key_enabled: true,
+            flip_mode: FlipKeyMode::DoubleShift,
+            toggle_hotkey: ToggleHotkey::CtrlShift,
+            shortcuts_in_english: false,
             password_check: true,
             composer,
 
@@ -132,6 +139,9 @@ impl KeyboardHook {
             combo_dirty: false,
             shift_tap_clean: false,
             last_shift_tap: 0,
+            ctrl_tap_clean: false,
+            last_ctrl_tap: 0,
+            alt_z_down: false,
 
             input_buf: Vec::with_capacity(64),
             key_state: [0; 256],
@@ -195,6 +205,10 @@ impl KeyboardHook {
 
     pub fn set_model(&mut self, model: Option<Arc<LangModel>>) {
         self.composer.model = model;
+    }
+
+    pub fn set_always_english(&mut self, words: WordList) {
+        self.composer.always_english = if words.is_empty() { None } else { Some(words) };
     }
 
     pub fn set_toggle_target(&mut self, window: HWND, message: u32) {
@@ -319,6 +333,8 @@ impl KeyboardHook {
                 self.combo_armed = false;
                 self.combo_dirty = false;
                 self.shift_tap_clean = false;
+                self.ctrl_tap_clean = false;
+                self.alt_z_down = false;
                 self.dead_key = false;
                 self.modifier_seen = true;
                 self.modifier_at = Instant::now();
@@ -337,6 +353,7 @@ impl KeyboardHook {
     fn clear_word(&mut self) {
         self.composer.reset();
         self.last_shift_tap = 0;
+        self.last_ctrl_tap = 0;
     }
 
     pub fn unhook(&mut self) {
@@ -351,6 +368,8 @@ impl KeyboardHook {
             || msg == win32::WM_MBUTTONDOWN
             || msg == win32::WM_XBUTTONDOWN
         {
+            // Ctrl+click is not a Ctrl tap.
+            self.ctrl_tap_clean = false;
             self.reset();
         }
     }
@@ -373,9 +392,12 @@ impl KeyboardHook {
                 self.combo_armed = false;
                 self.shift_tap_clean = false;
                 self.last_shift_tap = 0;
+                self.ctrl_tap_clean = false;
+                self.last_ctrl_tap = 0;
             }
             if down {
                 let was_shift = self.shift_down;
+                let was_ctrl = self.ctrl_down;
                 if is_ctrl {
                     self.ctrl_down = true;
                     self.shift_down = pressed(0x10);
@@ -383,25 +405,30 @@ impl KeyboardHook {
                     self.shift_down = true;
                     self.ctrl_down = pressed(0x11);
                 }
-                if self.ctrl_down && self.shift_down && !self.combo_dirty {
+                if self.ctrl_down
+                    && self.shift_down
+                    && !self.combo_dirty
+                    && self.toggle_hotkey == ToggleHotkey::CtrlShift
+                {
                     self.combo_armed = true;
                 }
                 if is_shift && !was_shift {
                     self.shift_tap_clean = !self.ctrl_down && !other_mod;
                 }
+                if is_ctrl && !was_ctrl {
+                    self.ctrl_tap_clean = !self.shift_down && !other_mod;
+                }
                 if is_ctrl {
                     self.shift_tap_clean = false;
+                } else {
+                    self.ctrl_tap_clean = false;
                 }
             } else {
                 if self.combo_armed && !self.combo_dirty {
                     self.combo_armed = false;
                     self.combo_dirty = true;
                     self.reset();
-                    if !self.toggle_window.is_null() {
-                        unsafe {
-                            win32::PostMessageW(self.toggle_window, self.toggle_message, 0, 0);
-                        }
-                    }
+                    self.ask_toggle();
                 }
                 if is_shift && self.shift_tap_clean {
                     self.shift_tap_clean = false;
@@ -409,30 +436,24 @@ impl KeyboardHook {
                         && k.time.wrapping_sub(self.last_shift_tap) <= DOUBLE_TAP_MS
                     {
                         self.last_shift_tap = 0;
-                        if self.enabled && !self.paused && self.flip_key_enabled {
-                            let now = unsafe { win32::GetForegroundWindow() };
-                            if now != self.last_window {
-                                self.reset();
-                                self.last_window = now;
-                            }
-                            let kind = self.focus_kind(now);
-                            if kind == WIN32_PASSWORD
-                                || (kind == DRAWS_OWN_CONTROLS
-                                    && self.password_check
-                                    && self.watch.is_password())
-                            {
-                                self.clear_word();
-                            } else if self.focus_by_message && !self.last_focus.is_null() {
-                                let e = self.composer.flip();
-                                let e = self.deliverable(e);
-                                self.post_edit(e.as_ref());
-                            } else {
-                                let e = self.composer.flip();
-                                self.send_to_box(e.as_ref(), None);
-                            }
+                        if self.flip_mode == FlipKeyMode::DoubleShift {
+                            self.flip_now();
                         }
                     } else {
                         self.last_shift_tap = k.time;
+                    }
+                }
+                if is_ctrl && self.ctrl_tap_clean {
+                    self.ctrl_tap_clean = false;
+                    if self.last_ctrl_tap != 0
+                        && k.time.wrapping_sub(self.last_ctrl_tap) <= DOUBLE_TAP_MS
+                    {
+                        self.last_ctrl_tap = 0;
+                        if self.flip_mode == FlipKeyMode::DoubleCtrl {
+                            self.flip_now();
+                        }
+                    } else {
+                        self.last_ctrl_tap = k.time;
                     }
                 }
                 if is_ctrl {
@@ -447,6 +468,32 @@ impl KeyboardHook {
             }
             return false;
         }
+        // Alt+Z: the key is kept from the program, and so is its release.
+        if vk == 0x5A && self.toggle_hotkey == ToggleHotkey::AltZ {
+            if down {
+                if pressed(0x12)
+                    && !pressed(0x11)
+                    && !pressed(0x10)
+                    && !pressed(0x5B)
+                    && !pressed(0x5C)
+                {
+                    if !self.alt_z_down {
+                        self.alt_z_down = true;
+                        self.shift_tap_clean = false;
+                        self.ctrl_tap_clean = false;
+                        self.reset();
+                        // A key between Alt down and up, so the program does not open its
+                        // menu bar when Alt goes up.
+                        self.send_mask_key();
+                        self.ask_toggle();
+                    }
+                    return true;
+                }
+            } else if self.alt_z_down {
+                self.alt_z_down = false;
+                return true;
+            }
+        }
         if !down {
             return false;
         }
@@ -456,12 +503,20 @@ impl KeyboardHook {
         }
         self.shift_tap_clean = false;
         self.last_shift_tap = 0;
+        self.ctrl_tap_clean = false;
+        self.last_ctrl_tap = 0;
 
         if matches!(vk, 0x14 | 0x90 | 0x91 | 0x12 | 0xA4 | 0xA5 | 0x5B | 0x5C) {
             return false;
         }
 
-        if !self.enabled || self.paused {
+        if self.paused {
+            return false;
+        }
+        // Vietnamese off: keys go through as typed; with "Gõ tắt cả khi tắt tiếng Việt" the
+        // word is kept so that a shortcut can still expand at word end.
+        let english = !self.enabled;
+        if english && !(self.shortcuts_in_english && self.composer.shortcuts_enabled) {
             return false;
         }
 
@@ -528,7 +583,12 @@ impl KeyboardHook {
         }
 
         if vk == 0x08 {
-            let e = self.composer.backspace();
+            let e = if english {
+                self.composer.english_backspace();
+                None
+            } else {
+                self.composer.backspace()
+            };
             if by_message {
                 let e = self.deliverable(e);
                 return match e {
@@ -543,7 +603,12 @@ impl KeyboardHook {
         }
 
         if ch != '\0' {
-            let e = self.composer.letter(ch);
+            let e = if english {
+                self.composer.english_letter(ch);
+                None
+            } else {
+                self.composer.letter(ch)
+            };
             if by_message {
                 let e = self.deliverable(e);
                 return match e {
@@ -574,7 +639,11 @@ impl KeyboardHook {
             } else {
                 '#'
             };
-            let e = self.composer.word_end(sep);
+            let e = if english {
+                self.composer.english_word_end(sep)
+            } else {
+                self.composer.word_end(sep)
+            };
             if moves_focus {
                 self.watch.focus_moved();
             }
@@ -601,6 +670,53 @@ impl KeyboardHook {
 
         self.reset();
         by_message && self.post_typed(vk, k.scanCode, shift)
+    }
+
+    fn ask_toggle(&mut self) {
+        if !self.toggle_window.is_null() {
+            unsafe {
+                win32::PostMessageW(self.toggle_window, self.toggle_message, 0, 0);
+            }
+        }
+    }
+
+    fn send_mask_key(&mut self) {
+        self.input_buf.clear();
+        self.push_key(features::SEPARATOR, 0, 0);
+        self.push_key(features::SEPARATOR, 0, win32::KEYEVENTF_KEYUP);
+        unsafe {
+            win32::SendInput(
+                self.input_buf.len() as u32,
+                self.input_buf.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+        self.input_buf.clear();
+    }
+
+    // The flip key was tapped twice: change the word being typed or the one just typed.
+    fn flip_now(&mut self) {
+        if !self.enabled || self.paused {
+            return;
+        }
+        let now = unsafe { win32::GetForegroundWindow() };
+        if now != self.last_window {
+            self.reset();
+            self.last_window = now;
+        }
+        let kind = self.focus_kind(now);
+        if kind == WIN32_PASSWORD
+            || (kind == DRAWS_OWN_CONTROLS && self.password_check && self.watch.is_password())
+        {
+            self.clear_word();
+        } else if self.focus_by_message && !self.last_focus.is_null() {
+            let e = self.composer.flip();
+            let e = self.deliverable(e);
+            self.post_edit(e.as_ref());
+        } else {
+            let e = self.composer.flip();
+            self.send_to_box(e.as_ref(), None);
+        }
     }
 
     fn focus_kind(&mut self, foreground: HWND) -> i32 {

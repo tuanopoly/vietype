@@ -4,6 +4,7 @@ pub mod engine;
 pub mod features;
 pub mod lang_model;
 pub mod password_watch;
+pub mod shortcut_text;
 pub mod update_check;
 pub mod usage;
 
@@ -15,3 +16,5 @@ pub mod shortcuts_dialog;
 pub mod tray_app;
 #[cfg(windows)]
 pub mod win32;
+#[cfg(windows)]
+pub mod words_dialog;

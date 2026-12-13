@@ -10,7 +10,7 @@ It has been tested on macOS 27 only.
 
 ## Install
 
-1. Download `vietype-mac-v0.8.0.zip` from the [Releases page](../../releases).
+1. Download `vietype-mac-v0.9.0.zip` from the [Releases page](../../releases).
 2. Open the zip. Drag `vietype.app` into Applications. Do not run it from Downloads: macOS ties the
    permission to the app where it is.
 3. Open vietype from Applications. The release is signed with a Developer ID and notarized, so
@@ -20,7 +20,7 @@ It has been tested on macOS 27 only.
 An icon appears in the menu bar: `VI` in a filled box while Vietnamese is on, `EN` in an outlined
 box while it is off. There is no Dock icon.
 
-To check the download, run `shasum -a 256 ~/Downloads/vietype-mac-v0.8.0.zip` and compare the
+To check the download, run `shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.zip` and compare the
 result with the SHA-256 in the release notes on the Releases page.
 
 ## Permission
@@ -43,12 +43,19 @@ and the warning triangle goes away.
 ## Typing
 
 - **Switch.** Press Control+Shift and release, or pick "Bật tiếng Việt (Control+Shift)" in the
-  menu. The title shows `VI` (Vietnamese) or `EN` (English).
+  menu. The title shows `VI` (Vietnamese) or `EN` (English). "Phím bật/tắt" picks the key:
+  Control+Shift (default) or Option+Z (Alt+Z on Windows). With Option+Z, Control+Shift does
+  nothing, and Option+Z types no `Ω`.
 - **English and Vietnamese detection** ("Tự nhận tiếng Anh và tiếng Việt", on by default). At the
   end of each word vietype keeps the Vietnamese result or puts back the keys you typed, from word
   frequencies and the language of the line: `anh test thwr` gives `anh test thử`.
-- **Flip** ("Bấm Shift hai lần để đổi chữ vừa gõ"). Tap Shift twice to switch the last word
-  between the Vietnamese result and the raw keys (`hair` and `hải`).
+- **Words that stay English** ("Từ luôn giữ tiếng Anh…", new in 0.9.0). A window with one word
+  per line (`list`, `host`, `mix`): those words always keep the keys you typed, in any case. Tap
+  the flip key twice to get the Vietnamese form once. Up to 500 words; "Lưu" (Cmd+S), "Hủy"
+  (Esc), "Xóa hết". It works while detection is on.
+- **Flip** ("Phím đổi chữ vừa gõ": "Shift hai lần", "Control hai lần" or "Tắt"). Tap Shift (or
+  Control) twice to switch the last word between the Vietnamese result and the raw keys (`hair`
+  and `hải`).
 - **Per-app memory** ("Nhớ bật/tắt theo từng ứng dụng"). When you switch with Control+Shift or the
   menu, vietype remembers on or off for that app, by bundle id, and restores it when the app comes
   back to the front. An app you never switched keeps the current state. vietype's own windows use
@@ -59,6 +66,8 @@ and the warning triangle goes away.
   mặc định" restores the six defaults, and an error names its line. While the caret is left of
   the `=`, vietype leaves your keys alone so you can type a key like `ddc`; right of it, Telex
   works as usual. The switch is "Gõ tắt" in the menu; the window's last line says when it is off.
+  Shortcuts follow your capitals: `Ko` gives `Không`, `KO` gives `KHÔNG`. "Gõ tắt cả khi tắt
+  tiếng Việt" (off by default) expands them while Vietnamese is off too.
 - **Tone style** ("Đặt dấu kiểu mới (oà, uý)"): `hòa` or `hoà`.
 
 Telex: `s f r x j` for sắc, huyền, hỏi, ngã, nặng, `z` removes the tone, `aa ee oo aw ow uw dd`

@@ -55,7 +55,8 @@
 // people can type the Vietnamese text with vietype itself. This window
 // does the same per line: while it is key and the caret is before the
 // line's `=` (or the line has none yet), the Hook is set aside
-// (tap::with_hook(|h| h.enabled = false)); after the `=` it works as
+// (tap::with_hook: h.enabled = false and h.paused, so shortcuts typed
+// while Vietnamese is off do not expand either); after the `=` it works as
 // usual. Evidence (live/p3-check.md): with the Hook working everywhere,
 // typing `ko = khoong` and `ddc = ddc` gave `không = không` and `đc = đc`
 // (keys nobody can type); with the pause, `ko = không` and `ddc = đc`.
@@ -978,6 +979,7 @@ fn set_paused(p: bool) {
         let on = state::with(|s| s.enabled);
         tap::with_hook(|h| {
             h.enabled = on;
+            h.paused = false;
             h.reset();
         });
     }
@@ -989,6 +991,7 @@ fn set_paused(p: bool) {
 fn check_paused_hook(was_paused: bool) {
     let on = tap::with_hook(|h| {
         let on = h.enabled;
+        h.paused = true;
         if on {
             h.enabled = false;
             h.reset();
@@ -1019,9 +1022,12 @@ fn watch() {
                 }
             });
         }
-        if PAUSED.with(|p| p.get()) && ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS) {
+        if PAUSED.with(|p| p.get())
+            && ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS | Changes::ENGLISH_WORDS)
+        {
             tap::with_hook(|h| {
                 h.enabled = false;
+                h.paused = true;
                 h.reset();
             });
         }

@@ -1,8 +1,8 @@
-vietype 0.8.0 cho macOS: gõ tiếng Việt bằng Telex hoặc VNI
+vietype 0.9.0 cho macOS: gõ tiếng Việt bằng Telex hoặc VNI
 
 Cài đặt
 1. Chỉ tải vietype từ trang chính thức: github.com/tuanopoly/vietype/releases. Chọn file
-   vietype-mac-v0.8.0.zip.
+   vietype-mac-v0.9.0.zip.
    Nếu một người quen gửi file cho bạn, hãy làm mục "Kiểm tra file" trước khi mở.
 2. Mở thư mục Downloads (Tải về) và bấm đúp vào file zip. macOS giải nén ra vietype.app
    ngay bên cạnh.
@@ -24,7 +24,7 @@ Kiểm tra file
 Mã SHA-256 của file zip trong từng bản nằm trên trang github.com/tuanopoly/vietype/releases,
 ở phần mô tả của bản đó.
 Mở Terminal (trong Applications > Utilities), gõ lệnh sau rồi bấm Return:
-   shasum -a 256 ~/Downloads/vietype-mac-v0.8.0.zip
+   shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.zip
 Nếu dãy chữ số hiện ra khác mã trên trang, dù chỉ một ký tự, đừng mở file.
 Nếu một người quen gửi file cho bạn, hãy so với mã trên trang đó, hoặc nhờ họ nhắn mã trong
 một tin nhắn riêng hay đọc qua điện thoại.
@@ -54,6 +54,8 @@ Bật và tắt
 - Bấm Control+Shift rồi thả ra: đổi giữa tiếng Việt (VI) và tiếng Anh (EN). Phím
   Control là phím ghi "control" ở góc dưới bên trái bàn phím Mac.
 - Hoặc bấm vào chữ VI hay EN trên thanh menu và chọn "Bật tiếng Việt (Control+Shift)".
+- Muốn đổi phím: chọn "Phím bật/tắt" trong menu, rồi "Control+Shift" (mặc định) hoặc
+  "Option+Z" (giống Alt+Z trên Windows). Khi chọn Option+Z, Control+Shift không đổi gì nữa.
 - Menu này cũng là nơi chọn Telex hay VNI, kiểu đặt dấu ("Đặt dấu kiểu mới (oà, uý)"),
   bật hoặc tắt từng tính năng, sửa bảng gõ tắt, khởi động cùng macOS, xem "Giới thiệu",
   hoặc "Thoát".
@@ -82,10 +84,15 @@ Tính năng
     owiii -> ơiii   lawsmmm -> lắmmm                (chữ kéo dài)
     khoks -> khók   cugx -> cũg    minkf -> mìnk    (k, g, nk, h ở cuối chữ)
   Muốn tắt: bỏ chọn "Tự nhận tiếng Anh và tiếng Việt" trong menu.
-- Bấm Shift hai lần để đổi chữ vừa gõ (bật sẵn): nếu vietype đoán sai, bấm nhanh Shift
+- Từ luôn giữ tiếng Anh (mới ở 0.9.0): chọn "Từ luôn giữ tiếng Anh…" trong menu, gõ mỗi
+  dòng một từ (ví dụ: list, host, mix) rồi bấm "Lưu" (Cmd+S). Các từ này luôn giữ đúng
+  phím bạn gõ, chữ hoa hay chữ thường đều được. "Xóa hết" xóa cả danh sách, "Hủy" (Esc)
+  bỏ thay đổi. Nhiều nhất 500 từ. Danh sách chỉ dùng khi bật "Tự nhận tiếng Anh và tiếng
+  Việt".
+- Đổi chữ vừa gõ (bật sẵn, bấm Shift hai lần): nếu vietype đoán sai, bấm nhanh Shift
   hai lần, không bấm phím nào khác. Chữ đang gõ, hoặc chữ vừa gõ xong ngay trước dấu cách,
-  đổi qua lại giữa bản tiếng Việt và đúng phím bạn đã gõ (hair <-> hải). Muốn tắt: bỏ chọn
-  "Bấm Shift hai lần để đổi chữ vừa gõ".
+  đổi qua lại giữa bản tiếng Việt và đúng phím bạn đã gõ (hair <-> hải). Trong menu "Phím
+  đổi chữ vừa gõ" chọn "Shift hai lần", "Control hai lần" hoặc "Tắt".
 - Nhớ bật/tắt theo từng ứng dụng (bật sẵn): vietype nhớ trạng thái bật hay tắt tiếng Việt
   cho từng ứng dụng (ví dụ: Safari, Messages, Terminal) khi bạn đổi bằng Control+Shift
   hoặc bằng menu. Khi bạn quay lại ứng dụng đó, vietype bật hoặc tắt như lần trước. Ứng
@@ -105,7 +112,9 @@ Tính năng
   "Khôi phục mặc định" đưa bảng về sáu gõ tắt có sẵn. Nếu một dòng sai, vietype chọn dòng
   đó và nói lỗi ở dòng mấy. Khi con trỏ ở bên trái dấu =, vietype để nguyên phím bạn gõ,
   nên bạn gõ được chữ viết tắt như "ddc". Bên phải dấu =, vietype gõ tiếng Việt như
-  thường. Bảng gõ tắt chứa được nhiều nhất 500 dòng. Muốn tắt gõ tắt: bỏ chọn "Gõ tắt"
+  thường. Bảng gõ tắt chứa được nhiều nhất 500 dòng. Gõ tắt theo chữ hoa bạn gõ: Ko ->
+  Không, KO -> KHÔNG. Chọn "Gõ tắt cả khi tắt tiếng Việt" để gõ tắt cả lúc đang tắt tiếng
+  Việt (EN). Muốn tắt gõ tắt: bỏ chọn "Gõ tắt"
   trong menu. Khi gõ tắt đang tắt, cửa sổ "Sửa gõ tắt" cũng ghi như vậy ở dòng dưới cùng.
 
 Chuyển bảng gõ tắt từ máy Windows

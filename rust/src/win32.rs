@@ -70,6 +70,7 @@ pub const MF_STRING: u32 = 0x0000;
 pub const MF_GRAYED: u32 = 0x0001;
 pub const MF_CHECKED: u32 = 0x0008;
 pub const MF_SEPARATOR: u32 = 0x0800;
+pub const MF_POPUP: u32 = 0x0010;
 
 pub const TPM_RIGHTBUTTON: u32 = 0x0002;
 pub const TPM_NONOTIFY: u32 = 0x0080;
@@ -83,6 +84,9 @@ pub const MB_ICONINFORMATION: u32 = 0x0000_0040;
 pub const MB_TOPMOST: u32 = 0x0004_0000;
 pub const IDYES: i32 = 6;
 pub const IDCANCEL: i32 = 2;
+pub const MB_OKCANCEL: u32 = 0x0000_0001;
+pub const MB_ICONQUESTION: u32 = 0x0000_0020;
+pub const IDOK: i32 = 1;
 
 pub const INPUT_KEYBOARD: u32 = 1;
 pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x1;
@@ -124,6 +128,10 @@ pub const WS_BORDER: u32 = 0x0080_0000;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
 pub const ES_AUTOHSCROLL: u32 = 0x0080;
+pub const ES_MULTILINE: u32 = 0x0004;
+pub const ES_AUTOVSCROLL: u32 = 0x0040;
+pub const ES_WANTRETURN: u32 = 0x1000;
+pub const WS_VSCROLL: u32 = 0x0020_0000;
 pub const BS_PUSHBUTTON: u32 = 0x0000_0000;
 pub const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
 pub const SS_LEFT: u32 = 0x0000_0000;
@@ -139,6 +147,7 @@ pub const LVS_EX_GRIDLINES: usize = 0x0001;
 pub const LVM_FIRST: u32 = 0x1000;
 pub const LVM_GETITEMCOUNT: u32 = LVM_FIRST + 4;
 pub const LVM_DELETEITEM: u32 = LVM_FIRST + 8;
+pub const LVM_DELETEALLITEMS: u32 = LVM_FIRST + 9;
 pub const LVM_GETNEXTITEM: u32 = LVM_FIRST + 12;
 pub const LVM_SETCOLUMNWIDTH: u32 = LVM_FIRST + 30;
 pub const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 54;
@@ -740,6 +749,47 @@ extern "system" {
         lpDirectory: *const u16,
         nShowCmd: i32,
     ) -> HINSTANCE;
+}
+
+pub const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+pub const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+pub const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+pub const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+pub const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+pub const OFN_EXPLORER: u32 = 0x0008_0000;
+
+#[repr(C)]
+#[allow(non_snake_case)]
+pub struct OPENFILENAMEW {
+    pub lStructSize: u32,
+    pub hwndOwner: HWND,
+    pub hInstance: HINSTANCE,
+    pub lpstrFilter: *const u16,
+    pub lpstrCustomFilter: *mut u16,
+    pub nMaxCustFilter: u32,
+    pub nFilterIndex: u32,
+    pub lpstrFile: *mut u16,
+    pub nMaxFile: u32,
+    pub lpstrFileTitle: *mut u16,
+    pub nMaxFileTitle: u32,
+    pub lpstrInitialDir: *const u16,
+    pub lpstrTitle: *const u16,
+    pub Flags: u32,
+    pub nFileOffset: u16,
+    pub nFileExtension: u16,
+    pub lpstrDefExt: *const u16,
+    pub lCustData: LPARAM,
+    pub lpfnHook: *const c_void,
+    pub lpTemplateName: *const u16,
+    pub pvReserved: *mut c_void,
+    pub dwReserved: u32,
+    pub FlagsEx: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    pub fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> BOOL;
+    pub fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> BOOL;
 }
 
 #[link(name = "comctl32")]

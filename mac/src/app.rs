@@ -229,17 +229,20 @@ fn single_instance() -> bool {
 /// Copies the state's settings into the Hook.
 pub fn apply_to_hook(h: &mut Hook, s: &AppState) {
     h.enabled = s.enabled;
-    h.flip_key_enabled = s.flip_key;
+    h.flip_key_mode = s.flip_key_mode;
+    h.toggle_hotkey = s.toggle_hotkey;
+    h.shortcuts_in_english = s.shortcuts_in_english;
     h.password_check = s.password_check;
     h.composer.method = s.method;
     h.composer.new_style = s.new_style;
     h.composer.auto_detect = s.auto_detect;
     h.composer.shortcuts_enabled = s.shortcuts_enabled;
     h.set_shortcuts(s.shortcuts.clone());
+    h.composer.always_english = (!s.english_words.is_empty()).then(|| s.english_words.clone());
     h.reset();
 }
 
-/// The tap's Ctrl+Shift report. Runs inside the tap callback: defer.
+/// The tap's Ctrl+Shift (or Option+Z) report. Runs inside the tap callback: defer.
 fn on_hotkey_toggle(on: bool) {
     defer(move || {
         state::update(|s| s.set_enabled_by_user(on));
@@ -388,7 +391,7 @@ pub fn run(o: Options) -> i32 {
         if ch.has(Changes::SAVED) {
             settings::with_store(|st| settings::save(st, s, ch & Changes::SAVED));
         }
-        if ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS) {
+        if ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS | Changes::ENGLISH_WORDS) {
             tap::with_hook(|h| apply_to_hook(h, s));
         }
     });

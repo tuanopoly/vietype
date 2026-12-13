@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use vietype::engine::InputMethod;
-use vietype::features::{self, ShortcutMap};
+use vietype::features::{self, FlipKeyMode, ShortcutMap, ToggleHotkey, WordList};
 
 use crate::ffi::*;
 use crate::state::AppState;
@@ -33,6 +33,15 @@ pub mod keys {
     pub const AUTO_RESTORE: &str = "AutoRestore";
     /// bool, default true: two Shift taps flip the last word.
     pub const FLIP_KEY: &str = "FlipKey";
+    /// int 0/1/2: two Shift taps, two Control taps, off (v0.9.0). Absent:
+    /// from FlipKey. Both are written.
+    pub const FLIP_KEY_MODE: &str = "FlipKeyMode";
+    /// int 0/1: Control+Shift (default) or Option+Z (Windows: Alt+Z) toggles (v0.9.0).
+    pub const TOGGLE_HOTKEY: &str = "ToggleHotkey";
+    /// bool, default false: shortcuts expand while Vietnamese is off (v0.9.0).
+    pub const SHORTCUTS_IN_ENGLISH: &str = "ShortcutsInEnglish";
+    /// string, one word per line: words that always stay English (v0.9.0).
+    pub const ENGLISH_WORDS: &str = "EnglishWords";
     /// bool, default true: remember on/off per app.
     pub const PER_APP: &str = "PerApp";
     /// bool, default true: shortcuts (gõ tắt) on.
@@ -298,7 +307,16 @@ pub fn load(s: &dyn Store) -> AppState {
         method,
         new_style: read_bool(s, keys::NEW_STYLE, false),
         auto_detect: read_bool(s, keys::AUTO_RESTORE, true),
-        flip_key: read_bool(s, keys::FLIP_KEY, true),
+        flip_key_mode: match read_int(s, keys::FLIP_KEY_MODE) {
+            Some(m) => FlipKeyMode::from_i32(m.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+            None if read_bool(s, keys::FLIP_KEY, true) => FlipKeyMode::DoubleShift,
+            None => FlipKeyMode::Off,
+        },
+        toggle_hotkey: ToggleHotkey::from_i32(
+            read_int(s, keys::TOGGLE_HOTKEY).unwrap_or(0).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        ),
+        shortcuts_in_english: read_bool(s, keys::SHORTCUTS_IN_ENGLISH, false),
+        english_words: read_string(s, keys::ENGLISH_WORDS).map(|t| WordList::parse(&t)).unwrap_or_default(),
         per_app: read_bool(s, keys::PER_APP, true),
         shortcuts_enabled: read_bool(s, keys::SHORTCUTS_ENABLED, true),
         password_check: read_bool(s, keys::PASSWORD_CHECK, true),
@@ -348,11 +366,17 @@ pub fn save(s: &mut dyn Store, st: &AppState, what: crate::state::Changes) {
     if what.has(Changes::OPTIONS) {
         s.set(keys::NEW_STYLE, Some(Value::Bool(st.new_style)));
         s.set(keys::AUTO_RESTORE, Some(Value::Bool(st.auto_detect)));
-        s.set(keys::FLIP_KEY, Some(Value::Bool(st.flip_key)));
+        s.set(keys::FLIP_KEY, Some(Value::Bool(st.flip_key_mode != FlipKeyMode::Off)));
+        s.set(keys::FLIP_KEY_MODE, Some(Value::Int(st.flip_key_mode.as_i32() as i64)));
+        s.set(keys::TOGGLE_HOTKEY, Some(Value::Int(st.toggle_hotkey.as_i32() as i64)));
+        s.set(keys::SHORTCUTS_IN_ENGLISH, Some(Value::Bool(st.shortcuts_in_english)));
         s.set(keys::PER_APP, Some(Value::Bool(st.per_app)));
         s.set(keys::SHORTCUTS_ENABLED, Some(Value::Bool(st.shortcuts_enabled)));
         s.set(keys::PASSWORD_CHECK, Some(Value::Bool(st.password_check)));
         s.set(keys::UPDATE_CHECK, Some(Value::Bool(st.update_check)));
+    }
+    if what.has(Changes::ENGLISH_WORDS) {
+        s.set(keys::ENGLISH_WORDS, Some(Value::Str(st.english_words.format())));
     }
     if what.has(Changes::APPS) {
         let items = st.apps.iter().map(|(k, v)| (k.clone(), Value::Bool(*v))).collect();
@@ -427,7 +451,10 @@ mod tests {
         assert!(st.enabled);
         assert_eq!(st.method, InputMethod::Telex);
         assert!(!st.new_style);
-        assert!(st.auto_detect && st.flip_key && st.per_app && st.shortcuts_enabled);
+        assert!(st.auto_detect && st.per_app && st.shortcuts_enabled);
+        assert_eq!(st.flip_key_mode, FlipKeyMode::DoubleShift);
+        assert_eq!(st.toggle_hotkey, ToggleHotkey::CtrlShift);
+        assert!(!st.shortcuts_in_english && st.english_words.is_empty());
         assert!(st.password_check && st.update_check);
         assert!(st.apps.is_empty());
         assert_eq!(st.shortcuts.get("ko"), Some("không"));
@@ -485,10 +512,59 @@ mod tests {
         s.set(keys::APPS, Some(Value::Dict(vec![("Com.Apple.Safari".into(), Value::Int(1))])));
         let st = load(&s);
         assert!(!st.enabled);
-        assert!(st.flip_key);
+        assert_eq!(st.flip_key_mode, FlipKeyMode::DoubleShift);
         assert_eq!(st.shortcuts.len(), 1);
         assert_eq!(st.shortcuts.get("ok"), Some("được"));
         assert_eq!(st.apps.get("com.apple.safari"), Some(&true));
+    }
+
+    #[test]
+    fn v090_options_round_trip() {
+        let mut s = MemStore::default();
+        let mut st = load(&s);
+        st.flip_key_mode = FlipKeyMode::DoubleCtrl;
+        st.toggle_hotkey = ToggleHotkey::AltZ;
+        st.shortcuts_in_english = true;
+        st.english_words = WordList::parse("list host\nMix");
+        save(&mut s, &st, Changes::all());
+        assert_eq!(s.get(keys::FLIP_KEY_MODE), Some(Value::Int(1)));
+        assert_eq!(s.get(keys::FLIP_KEY), Some(Value::Bool(true)));
+        assert_eq!(s.get(keys::TOGGLE_HOTKEY), Some(Value::Int(1)));
+        assert_eq!(s.get(keys::SHORTCUTS_IN_ENGLISH), Some(Value::Bool(true)));
+        assert_eq!(s.get(keys::ENGLISH_WORDS), Some(Value::Str("host\nlist\nMix".into())));
+        let back = load(&s);
+        assert_eq!(back.flip_key_mode, FlipKeyMode::DoubleCtrl);
+        assert_eq!(back.toggle_hotkey, ToggleHotkey::AltZ);
+        assert!(back.shortcuts_in_english);
+        assert_eq!(back.english_words, st.english_words);
+        st.flip_key_mode = FlipKeyMode::Off;
+        save(&mut s, &st, Changes::OPTIONS);
+        assert_eq!(s.get(keys::FLIP_KEY), Some(Value::Bool(false)));
+        assert_eq!(load(&s).flip_key_mode, FlipKeyMode::Off);
+        // Only the word list: nothing else written.
+        let mut w = MemStore::default();
+        save(&mut w, &st, Changes::ENGLISH_WORDS);
+        assert!(w.get(keys::ENGLISH_WORDS).is_some() && w.get(keys::FLIP_KEY_MODE).is_none());
+    }
+
+    #[test]
+    fn flip_key_mode_falls_back_to_flip_key() {
+        let mut s = MemStore::default();
+        s.set(keys::FLIP_KEY, Some(Value::Bool(false)));
+        assert_eq!(load(&s).flip_key_mode, FlipKeyMode::Off);
+        s.set(keys::FLIP_KEY, Some(Value::Int(1))); // Windows-style DWORD
+        assert_eq!(load(&s).flip_key_mode, FlipKeyMode::DoubleShift);
+        // FlipKeyMode wins over FlipKey; unknown numbers mean the default.
+        s.set(keys::FLIP_KEY_MODE, Some(Value::Int(2)));
+        assert_eq!(load(&s).flip_key_mode, FlipKeyMode::Off);
+        s.set(keys::FLIP_KEY_MODE, Some(Value::Int(9)));
+        assert_eq!(load(&s).flip_key_mode, FlipKeyMode::DoubleShift);
+        s.set(keys::TOGGLE_HOTKEY, Some(Value::Int(1)));
+        assert_eq!(load(&s).toggle_hotkey, ToggleHotkey::AltZ);
+        s.set(keys::TOGGLE_HOTKEY, Some(Value::Str("altz".into())));
+        assert_eq!(load(&s).toggle_hotkey, ToggleHotkey::CtrlShift);
+        s.set(keys::ENGLISH_WORDS, Some(Value::Str("\u{FEFF}list, two words\n\n".into())));
+        assert_eq!(load(&s).english_words.sorted_words(), ["list", "two", "words"]);
     }
 
     /// One round trip through the real CFPreferences, in a throwaway domain:

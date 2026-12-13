@@ -22,6 +22,7 @@ mod app;
 mod apps;
 mod ax;
 mod crash;
+mod english_words_window;
 mod ffi;
 mod hook;
 mod inject;

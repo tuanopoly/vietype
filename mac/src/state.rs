@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use vietype::engine::InputMethod;
-use vietype::features::ShortcutMap;
+use vietype::features::{FlipKeyMode, ShortcutMap, ToggleHotkey, WordList};
 
 /// Problems and conditions shown by the menu (P1) and watched by app.rs/P2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,12 +56,21 @@ pub struct AppState {
     pub method: InputMethod,
     pub new_style: bool,
     pub auto_detect: bool,
-    pub flip_key: bool,
+    /// What flips the last word: two Shift taps (default), two Control
+    /// taps, or nothing. Saved as FlipKeyMode, and as FlipKey (mode != Off)
+    /// for older versions.
+    pub flip_key_mode: FlipKeyMode,
+    /// What switches Vietnamese on and off: Control+Shift (default) or Option+Z.
+    pub toggle_hotkey: ToggleHotkey,
     pub per_app: bool,
     pub shortcuts_enabled: bool,
     pub password_check: bool,
     pub update_check: bool,
+    /// Shortcuts still expand while Vietnamese is off.
+    pub shortcuts_in_english: bool,
     pub shortcuts: ShortcutMap,
+    /// Words that always stay English (Từ luôn giữ tiếng Anh).
+    pub english_words: WordList,
     /// Saved per-app state: lowercased bundle id -> on.
     pub apps: BTreeMap<String, bool>,
 
@@ -82,12 +91,15 @@ impl Default for AppState {
             method: InputMethod::Telex,
             new_style: false,
             auto_detect: true,
-            flip_key: true,
+            flip_key_mode: FlipKeyMode::DoubleShift,
+            toggle_hotkey: ToggleHotkey::CtrlShift,
             per_app: true,
             shortcuts_enabled: true,
             password_check: true,
             update_check: true,
+            shortcuts_in_english: false,
             shortcuts: vietype::features::default_shortcuts(),
+            english_words: WordList::new(),
             apps: BTreeMap::new(),
             current_app: None,
             flags: Flags::default(),
@@ -104,18 +116,19 @@ impl Changes {
     pub const NONE: Changes = Changes(0);
     pub const ENABLED: Changes = Changes(1);
     pub const METHOD: Changes = Changes(1 << 1);
-    /// new_style, auto_detect, flip_key, per_app, shortcuts_enabled,
-    /// password_check, update_check.
+    /// new_style, auto_detect, flip_key_mode, toggle_hotkey, per_app,
+    /// shortcuts_enabled, shortcuts_in_english, password_check, update_check.
     pub const OPTIONS: Changes = Changes(1 << 2);
     pub const SHORTCUTS: Changes = Changes(1 << 3);
     pub const APPS: Changes = Changes(1 << 4);
     pub const CURRENT_APP: Changes = Changes(1 << 5);
     pub const FLAGS: Changes = Changes(1 << 6);
+    pub const ENGLISH_WORDS: Changes = Changes(1 << 7);
     /// The parts settings.rs stores.
-    pub const SAVED: Changes = Changes(0b1_1111);
+    pub const SAVED: Changes = Changes(0b1001_1111);
 
     pub const fn all() -> Changes {
-        Changes(0x7F)
+        Changes(0xFF)
     }
     pub fn has(self, c: Changes) -> bool {
         self.0 & c.0 != 0
@@ -156,13 +169,27 @@ pub fn diff(a: &AppState, b: &AppState) -> Changes {
     if a.method != b.method {
         c |= Changes::METHOD;
     }
-    if (a.new_style, a.auto_detect, a.flip_key, a.per_app, a.shortcuts_enabled, a.password_check, a.update_check)
-        != (b.new_style, b.auto_detect, b.flip_key, b.per_app, b.shortcuts_enabled, b.password_check, b.update_check)
-    {
+    let opts = |s: &AppState| {
+        (
+            s.new_style,
+            s.auto_detect,
+            s.flip_key_mode,
+            s.toggle_hotkey,
+            s.per_app,
+            s.shortcuts_enabled,
+            s.shortcuts_in_english,
+            s.password_check,
+            s.update_check,
+        )
+    };
+    if opts(a) != opts(b) {
         c |= Changes::OPTIONS;
     }
     if !same_shortcuts(&a.shortcuts, &b.shortcuts) {
         c |= Changes::SHORTCUTS;
+    }
+    if a.english_words != b.english_words {
+        c |= Changes::ENGLISH_WORDS;
     }
     if a.apps != b.apps {
         c |= Changes::APPS;
@@ -303,6 +330,16 @@ mod tests {
         e.update_check = false;
         assert_eq!(diff(&a, &e), Changes::OPTIONS);
         assert!(Changes::SAVED.has(Changes::APPS) && !Changes::SAVED.has(Changes::FLAGS));
+        let mut f = a.clone();
+        f.flip_key_mode = FlipKeyMode::DoubleCtrl;
+        f.toggle_hotkey = ToggleHotkey::AltZ;
+        f.shortcuts_in_english = true;
+        assert_eq!(diff(&a, &f), Changes::OPTIONS);
+        let mut w = a.clone();
+        w.english_words.insert("list".into());
+        assert_eq!(diff(&a, &w), Changes::ENGLISH_WORDS);
+        assert!(Changes::SAVED.has(Changes::ENGLISH_WORDS));
+        assert!(!Changes::SAVED.has(Changes::CURRENT_APP));
     }
 
     #[test]

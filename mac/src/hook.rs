@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use vietype::composer::{Composer, Edit};
 use vietype::engine::InputMethod;
-use vietype::features;
+use vietype::features::{self, FlipKeyMode, ToggleHotkey};
 use vietype::lang_model::LangModel;
 
 /// Typed before backspaces so an autocomplete selection (browser address bars)
@@ -19,6 +19,9 @@ const KC_RETURN: u16 = 36;
 const KC_TAB: u16 = 48;
 const KC_DELETE: u16 = 51;
 const KC_KEYPAD_ENTER: u16 = 76;
+/// kVK_ANSI_Z: the physical Z key. Option+Z gives "Ω" on a US layout, so
+/// the Option+Z toggle goes by keycode, not by text.
+pub const KC_Z: u16 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -38,6 +41,16 @@ pub struct KeyIn {
     pub app: i64,
     /// IsSecureEventInputEnabled() at the time of the key.
     pub secure: bool,
+    /// The virtual keycode (kVK_*).
+    pub keycode: u16,
+    /// Option held, and no Command, Control or Shift.
+    pub alt_only: bool,
+}
+
+impl Default for KeyIn {
+    fn default() -> Self {
+        KeyIn { key: Key::Other, shortcut: false, app: 0, secure: false, keycode: u16::MAX, alt_only: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +65,9 @@ pub enum Out {
 pub enum Decision {
     Pass,
     Swallow(Vec<Out>),
+    /// The toggle hotkey (Option+Z): the key is swallowed and Vietnamese
+    /// is now on (true) or off.
+    Toggled(bool),
 }
 
 /// What the focused field reported just before an edit (filled in by ax.rs).
@@ -211,7 +227,13 @@ pub fn with_test_shortcuts(mut m: features::ShortcutMap) -> features::ShortcutMa
 
 pub struct Hook {
     pub enabled: bool,
-    pub flip_key_enabled: bool,
+    /// Set aside by one of vietype's own windows (shortcut keys, the English
+    /// word list): every key passes as typed, shortcuts included.
+    pub paused: bool,
+    pub flip_key_mode: FlipKeyMode,
+    pub toggle_hotkey: ToggleHotkey,
+    /// While Vietnamese is off, shortcuts still expand (Composer English mode).
+    pub shortcuts_in_english: bool,
     pub filler: bool,
     /// Setting PasswordCheck: leave keys alone in password fields that macOS
     /// Secure Input does not cover (see Field::password).
@@ -224,8 +246,10 @@ pub struct Hook {
     shift_down: bool,
     combo_armed: bool,
     combo_dirty: bool,
-    shift_tap_clean: bool,
-    last_shift_tap: Option<u64>,
+    /// The flip key (Shift or Control, by flip_key_mode) went down with
+    /// nothing else since.
+    tap_clean: bool,
+    last_tap: Option<u64>,
 
     /// What vietype believes it put before the caret since the last reset.
     screen: Vec<char>,
@@ -245,7 +269,10 @@ impl Hook {
         composer.model = model;
         Self {
             enabled: true,
-            flip_key_enabled: true,
+            paused: false,
+            flip_key_mode: FlipKeyMode::DoubleShift,
+            toggle_hotkey: ToggleHotkey::CtrlShift,
+            shortcuts_in_english: false,
             filler: true,
             password_check: true,
             composer,
@@ -255,8 +282,8 @@ impl Hook {
             shift_down: false,
             combo_armed: false,
             combo_dirty: false,
-            shift_tap_clean: false,
-            last_shift_tap: None,
+            tap_clean: false,
+            last_tap: None,
             screen: Vec::with_capacity(SCREEN_MAX + 8),
             blind: false,
             rejected: 0,
@@ -271,7 +298,7 @@ impl Hook {
 
     pub fn reset(&mut self) {
         self.composer.reset();
-        self.last_shift_tap = None;
+        self.last_tap = None;
         self.screen.fill('\0');
         self.screen.clear();
         self.blind = false;
@@ -285,7 +312,7 @@ impl Hook {
         self.shift_down = false;
         self.combo_armed = false;
         self.combo_dirty = false;
-        self.shift_tap_clean = false;
+        self.tap_clean = false;
     }
 
     pub fn on_mouse_down(&mut self) {
@@ -293,7 +320,7 @@ impl Hook {
             self.combo_dirty = true;
             self.combo_armed = false;
         }
-        self.shift_tap_clean = false;
+        self.tap_clean = false;
         self.reset();
     }
 
@@ -309,7 +336,7 @@ impl Hook {
             self.combo_dirty = true;
             self.combo_armed = false;
         }
-        self.shift_tap_clean = false;
+        self.tap_clean = false;
         self.reset();
     }
 
@@ -408,7 +435,7 @@ impl Hook {
             self.track(key);
             return Decision::Pass;
         }
-        let e = self.composer.word_end(sep);
+        let e = if self.enabled { self.composer.word_end(sep) } else { self.composer.english_word_end(sep) };
         self.decide(e, key, true, p)
     }
 
@@ -416,15 +443,31 @@ impl Hook {
         self.handle_key_with(k, &mut NoProbe)
     }
 
+    /// Is this key-down the Option+Z toggle (in that mode)? The tap also
+    /// swallows its autorepeats, so a held Option+Z types no "Ω".
+    pub fn is_toggle_key(&self, keycode: u16, alt_only: bool) -> bool {
+        self.toggle_hotkey == ToggleHotkey::AltZ && keycode == KC_Z && alt_only
+    }
+
+    /// Vietnamese off, but shortcuts still expand.
+    fn english_shortcuts(&self) -> bool {
+        !self.enabled && !self.paused && self.shortcuts_in_english && self.composer.shortcuts_enabled
+    }
+
     pub fn handle_key_with(&mut self, k: KeyIn, p: &mut dyn FieldProbe) -> Decision {
         if self.ctrl_down || self.shift_down {
             self.combo_dirty = true;
             self.combo_armed = false;
         }
-        self.shift_tap_clean = false;
-        self.last_shift_tap = None;
+        self.tap_clean = false;
+        self.last_tap = None;
 
-        if !self.enabled {
+        if self.is_toggle_key(k.keycode, k.alt_only) {
+            self.reset();
+            self.enabled = !self.enabled;
+            return Decision::Toggled(self.enabled);
+        }
+        if self.paused || (!self.enabled && !self.english_shortcuts()) {
             return Decision::Pass;
         }
         if k.app != self.last_app {
@@ -448,6 +491,16 @@ impl Hook {
                 self.track(k.key);
                 Decision::Pass
             }
+            Key::Backspace if !self.enabled => {
+                self.composer.english_backspace();
+                self.track(k.key);
+                Decision::Pass
+            }
+            Key::Text(c) if !self.enabled && c.is_ascii_alphanumeric() => {
+                self.composer.english_letter(c);
+                self.track(k.key);
+                Decision::Pass
+            }
             Key::Backspace => {
                 let e = self.composer.backspace();
                 self.decide(e, k.key, false, p)
@@ -467,8 +520,9 @@ impl Hook {
         }
     }
 
-    /// flagsChanged. Ctrl+Shift pressed and released alone toggles; two clean
-    /// Shift taps within DOUBLE_TAP_MS flip the current or last word.
+    /// flagsChanged. Ctrl+Shift pressed and released alone toggles (in that
+    /// mode); two clean taps of the flip key (Shift, or Control, by
+    /// flip_key_mode) within DOUBLE_TAP_MS flip the current or last word.
     pub fn on_flags(&mut self, m: Mods, time_ms: u64, app: i64, secure: bool) -> ModEvent {
         self.on_flags_with(m, time_ms, app, secure, &mut NoProbe)
     }
@@ -481,8 +535,8 @@ impl Hook {
                 self.combo_dirty = true;
                 self.combo_armed = false;
             }
-            self.shift_tap_clean = false;
-            self.last_shift_tap = None;
+            self.tap_clean = false;
+            self.last_tap = None;
         }
         let mut ev = ModEvent::Nothing;
         if m.shift != old.shift {
@@ -508,15 +562,21 @@ impl Hook {
         secure: bool,
         p: &mut dyn FieldProbe,
     ) -> ModEvent {
-        let is_shift = !is_ctrl;
+        // The modifier whose double tap flips (Control: true), if any.
+        let flip_mod = match self.flip_key_mode {
+            FlipKeyMode::DoubleShift => Some(false),
+            FlipKeyMode::DoubleCtrl => Some(true),
+            FlipKeyMode::Off => None,
+        };
+        let is_flip = flip_mod == Some(is_ctrl);
         if m.other {
             self.combo_dirty = true;
             self.combo_armed = false;
-            self.shift_tap_clean = false;
-            self.last_shift_tap = None;
+            self.tap_clean = false;
+            self.last_tap = None;
         }
         if down {
-            let was_shift = self.shift_down;
+            let was_down = if is_ctrl { self.ctrl_down } else { self.shift_down };
             if is_ctrl {
                 self.ctrl_down = true;
                 self.shift_down = m.shift;
@@ -527,28 +587,28 @@ impl Hook {
             if self.ctrl_down && self.shift_down && !self.combo_dirty {
                 self.combo_armed = true;
             }
-            if is_shift && !was_shift {
-                self.shift_tap_clean = !self.ctrl_down && !m.other;
-            }
-            if is_ctrl {
-                self.shift_tap_clean = false;
+            if is_flip && !was_down {
+                let other_down = if is_ctrl { self.shift_down } else { self.ctrl_down };
+                self.tap_clean = !other_down && !m.other;
+            } else if !is_flip {
+                self.tap_clean = false;
             }
             return ModEvent::Nothing;
         }
         let mut ev = ModEvent::Nothing;
-        if self.combo_armed && !self.combo_dirty {
+        if self.combo_armed && !self.combo_dirty && self.toggle_hotkey == ToggleHotkey::CtrlShift {
             self.combo_armed = false;
             self.combo_dirty = true;
             self.reset();
             self.enabled = !self.enabled;
             ev = ModEvent::Toggled(self.enabled);
         }
-        if is_shift && self.shift_tap_clean {
-            self.shift_tap_clean = false;
-            match self.last_shift_tap {
+        if is_flip && self.tap_clean {
+            self.tap_clean = false;
+            match self.last_tap {
                 Some(t) if time.saturating_sub(t) <= DOUBLE_TAP_MS => {
-                    self.last_shift_tap = None;
-                    if self.enabled && self.flip_key_enabled {
+                    self.last_tap = None;
+                    if self.enabled && !self.paused {
                         if app != self.last_app {
                             self.reset();
                             self.last_app = app;
@@ -563,8 +623,10 @@ impl Hook {
                         }
                     }
                 }
-                _ => self.last_shift_tap = Some(time),
+                _ => self.last_tap = Some(time),
             }
+        } else if !is_flip {
+            self.tap_clean = false;
         }
         if is_ctrl {
             self.ctrl_down = false;
@@ -630,6 +692,7 @@ impl Sim {
                 self.swallowed += 1;
                 self.apply_outs(key, outs);
             }
+            Decision::Toggled(_) => self.swallowed += 1,
         }
     }
 
@@ -718,7 +781,7 @@ pub fn run_script(hook: &mut Hook, steps: &[Step], trace: bool) -> Sim {
                 if upper {
                     flags(hook, &mut sim, Mods { shift: true, ..Mods::default() }, t, app, secure);
                 }
-                let d = hook.handle_key(KeyIn { key, shortcut: false, app, secure });
+                let d = hook.handle_key(KeyIn { key, shortcut: false, app, secure, ..KeyIn::default() });
                 if trace {
                     eprintln!("  {:?} -> {:?}", key, d);
                 }
@@ -749,13 +812,13 @@ pub fn run_script(hook: &mut Hook, steps: &[Step], trace: bool) -> Sim {
             }
             Step::Click => hook.on_mouse_down(),
             Step::Nav => {
-                let d = hook.handle_key(KeyIn { key: Key::Other, shortcut: false, app, secure });
+                let d = hook.handle_key(KeyIn { key: Key::Other, shortcut: false, app, secure, ..KeyIn::default() });
                 sim.apply(Key::Other, &d);
             }
             Step::Cmd(c) => {
                 let cmd = Mods { other: true, ..Mods::default() };
                 flags(hook, &mut sim, cmd, t, app, secure);
-                let d = hook.handle_key(KeyIn { key: Key::Text(c), shortcut: true, app, secure });
+                let d = hook.handle_key(KeyIn { key: Key::Text(c), shortcut: true, app, secure, ..KeyIn::default() });
                 if d != Decision::Pass {
                     sim.apply(Key::Other, &d);
                 }
@@ -835,7 +898,7 @@ mod tests {
         let mut lie = lie_first;
         for step in parse_script(keys).unwrap() {
             let Step::Type(key) = step else { panic!("keys only") };
-            let k = KeyIn { key, shortcut: false, app: 1, secure: false };
+            let k = KeyIn { key, shortcut: false, app: 1, secure: false, ..KeyIn::default() };
             let d = match probe {
                 None => h.handle_key(k),
                 Some(autocomplete) => {
@@ -912,7 +975,7 @@ mod tests {
         let mut asked = Vec::new();
         for step in parse_script(keys).unwrap() {
             let Step::Type(key) = step else { panic!("keys only") };
-            let k = KeyIn { key, shortcut: false, app: 1, secure: false };
+            let k = KeyIn { key, shortcut: false, app: 1, secure: false, ..KeyIn::default() };
             let mut p = SafariField { text: &sim.text, asked: Vec::new() };
             let d = h.handle_key_with(k, &mut p);
             let wants = p.asked;
@@ -997,7 +1060,7 @@ mod tests {
         for step in parse_script(keys).unwrap() {
             let d = match step {
                 Step::Type(key) => {
-                    let d = h.handle_key_with(KeyIn { key, shortcut: false, app: 1, secure: false }, &mut p);
+                    let d = h.handle_key_with(KeyIn { key, shortcut: false, app: 1, secure: false, ..KeyIn::default() }, &mut p);
                     sim.apply(key, &d);
                     continue;
                 }
@@ -1093,7 +1156,7 @@ mod tests {
     #[test]
     fn letter_edits_are_swallowed_and_word_end_replays_key() {
         let mut h = Hook::new(InputMethod::Telex, Some(model()));
-        let k = |key| KeyIn { key, shortcut: false, app: 1, secure: false };
+        let k = |key| KeyIn { key, shortcut: false, app: 1, secure: false, ..KeyIn::default() };
         assert_eq!(h.handle_key(k(Key::Text('a'))), Decision::Pass);
         match h.handle_key(k(Key::Text('a'))) {
             Decision::Swallow(outs) => {
@@ -1122,7 +1185,7 @@ mod tests {
     #[test]
     fn autorepeat_forgets_the_word_and_passes() {
         let mut h = Hook::new(InputMethod::Telex, Some(model()));
-        let k = |key| KeyIn { key, shortcut: false, app: 1, secure: false };
+        let k = |key| KeyIn { key, shortcut: false, app: 1, secure: false, ..KeyIn::default() };
         assert_eq!(h.handle_key(k(Key::Text('a'))), Decision::Pass);
         h.on_autorepeat();
         // Without the reset this second "a" would make "â".
@@ -1248,6 +1311,225 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn key(c: char) -> KeyIn {
+        KeyIn { key: Key::Text(c), app: 1, ..KeyIn::default() }
+    }
+
+    /// Option+Z as the tap reports it: keycode 6, Option alone, and the
+    /// text a US layout gives for it ("Ω").
+    fn option_z() -> KeyIn {
+        KeyIn { key: Key::Text('Ω'), shortcut: true, app: 1, keycode: KC_Z, alt_only: true, ..KeyIn::default() }
+    }
+
+    fn ctrl_shift(h: &mut Hook, t: u64) -> Vec<ModEvent> {
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let both = Mods { ctrl: true, shift: true, ..Mods::default() };
+        vec![
+            h.on_flags(ctrl, t, 1, false),
+            h.on_flags(both, t + 40, 1, false),
+            h.on_flags(ctrl, t + 80, 1, false),
+            h.on_flags(Mods::default(), t + 120, 1, false),
+        ]
+    }
+
+    #[test]
+    fn option_z_toggles_by_keycode_in_that_mode() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        // Control+Shift mode (default): Option+Z is just a key.
+        assert_eq!(h.handle_key(option_z()), Decision::Pass);
+        assert!(h.enabled);
+        h.toggle_hotkey = ToggleHotkey::AltZ;
+        assert!(h.is_toggle_key(KC_Z, true));
+        assert!(!h.is_toggle_key(KC_Z, false), "Option+Shift+Z, Cmd+Option+Z: no");
+        assert!(!h.is_toggle_key(0, true), "Option+A: no");
+        assert_eq!(h.handle_key(option_z()), Decision::Toggled(false));
+        assert!(!h.enabled);
+        // Off: keys pass. Option+Z turns it back on even then.
+        assert_eq!(h.handle_key(key('a')), Decision::Pass);
+        assert_eq!(h.handle_key(option_z()), Decision::Toggled(true));
+        assert!(h.enabled);
+        // The text does not matter, the keycode does (another layout).
+        let azerty = KeyIn { key: Key::Text('Å'), ..option_z() };
+        assert_eq!(h.handle_key(azerty), Decision::Toggled(false));
+        // Not without Option alone, and not other keys with Option.
+        let cmd_opt_z = KeyIn { alt_only: false, ..option_z() };
+        assert_eq!(h.handle_key(cmd_opt_z), Decision::Pass);
+        let opt_x = KeyIn { keycode: 7, ..option_z() };
+        assert_eq!(h.handle_key(opt_x), Decision::Pass);
+        // Sim: the key is swallowed, nothing is typed.
+        let mut sim = Sim::default();
+        sim.apply(Key::Text('Ω'), &h.handle_key(option_z()));
+        assert_eq!(sim.string(), "");
+        assert_eq!(sim.swallowed, 1);
+    }
+
+    #[test]
+    fn ctrl_shift_does_not_toggle_in_option_z_mode() {
+        let mut h = Hook::new(InputMethod::Telex, None);
+        assert!(ctrl_shift(&mut h, 0).contains(&ModEvent::Toggled(false)));
+        assert!(!h.enabled);
+        h.enabled = true;
+        h.toggle_hotkey = ToggleHotkey::AltZ;
+        assert!(ctrl_shift(&mut h, 1000).iter().all(|e| *e == ModEvent::Nothing));
+        assert!(h.enabled);
+    }
+
+    fn taps(h: &mut Hook, m: Mods, t: u64) -> Vec<ModEvent> {
+        vec![
+            h.on_flags(m, t, 1, false),
+            h.on_flags(Mods::default(), t + 60, 1, false),
+            h.on_flags(m, t + 120, 1, false),
+            h.on_flags(Mods::default(), t + 180, 1, false),
+        ]
+    }
+
+    fn typed(h: &mut Hook, keys: &str) -> Sim {
+        let mut sim = Sim::default();
+        for c in keys.chars() {
+            let k = if c == ' ' { Key::Text(' ') } else { Key::Text(c) };
+            let d = h.handle_key(KeyIn { key: k, app: 1, ..KeyIn::default() });
+            sim.apply(k, &d);
+        }
+        sim
+    }
+
+    fn flipped(ev: &[ModEvent], sim: &mut Sim) -> bool {
+        let mut any = false;
+        for e in ev {
+            if let ModEvent::Edit(outs) = e {
+                sim.apply_outs(Key::Other, outs);
+                any = true;
+            }
+        }
+        any
+    }
+
+    #[test]
+    fn flip_by_double_ctrl_and_off() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        // Double Shift (default) as before; Control taps do nothing.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut sim = typed(&mut h, "tieengs ");
+        assert!(!flipped(&taps(&mut h, ctrl, 0), &mut sim));
+        assert!(flipped(&taps(&mut h, shift, 1000), &mut sim));
+        assert_eq!(sim.string(), "tieengs ");
+        // Double Control.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.flip_key_mode = FlipKeyMode::DoubleCtrl;
+        let mut sim = typed(&mut h, "tieengs ");
+        assert!(!flipped(&taps(&mut h, shift, 0), &mut sim), "Shift no longer flips");
+        assert!(flipped(&taps(&mut h, ctrl, 1000), &mut sim));
+        assert_eq!(sim.string(), "tieengs ");
+        assert!(flipped(&taps(&mut h, ctrl, 2000), &mut sim));
+        assert_eq!(sim.string(), "tiếng ");
+        // Too slow, or with a key, Shift or a click in between: no flip.
+        let mut sim = typed(&mut h, "vieejt ");
+        let slow = [
+            h.on_flags(ctrl, 3000, 1, false),
+            h.on_flags(Mods::default(), 3050, 1, false),
+            h.on_flags(ctrl, 3000 + DOUBLE_TAP_MS + 100, 1, false),
+            h.on_flags(Mods::default(), 3000 + DOUBLE_TAP_MS + 150, 1, false),
+        ];
+        assert!(!flipped(&slow, &mut sim));
+        h.on_flags(ctrl, 5000, 1, false);
+        h.on_flags(Mods::default(), 5050, 1, false);
+        h.on_mouse_down();
+        h.on_flags(ctrl, 5100, 1, false);
+        assert_eq!(h.on_flags(Mods::default(), 5150, 1, false), ModEvent::Nothing);
+        let ctrl_shift_m = Mods { ctrl: true, shift: true, ..Mods::default() };
+        let mixed = [
+            h.on_flags(ctrl, 6000, 1, false),
+            h.on_flags(ctrl_shift_m, 6020, 1, false),
+            h.on_flags(ctrl, 6040, 1, false),
+            h.on_flags(Mods::default(), 6060, 1, false),
+            h.on_flags(ctrl, 6100, 1, false),
+            h.on_flags(Mods::default(), 6150, 1, false),
+        ];
+        // That was a Control+Shift toggle, then a single Control tap.
+        assert!(!flipped(&mixed, &mut sim));
+        assert!(!h.enabled);
+        // Off: neither key flips.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.flip_key_mode = FlipKeyMode::Off;
+        let mut sim = typed(&mut h, "tieengs ");
+        assert!(!flipped(&taps(&mut h, shift, 0), &mut sim));
+        assert!(!flipped(&taps(&mut h, ctrl, 1000), &mut sim));
+        assert_eq!(sim.string(), "tiếng ");
+        // Ctrl+Shift still toggles in every flip mode.
+        for m in [FlipKeyMode::DoubleShift, FlipKeyMode::DoubleCtrl, FlipKeyMode::Off] {
+            let mut h = Hook::new(InputMethod::Telex, None);
+            h.flip_key_mode = m;
+            assert!(ctrl_shift(&mut h, 0).contains(&ModEvent::Toggled(false)), "{:?}", m);
+        }
+    }
+
+    #[test]
+    fn shortcuts_while_vietnamese_is_off() {
+        let run_off = |in_english: bool, keys: &str| {
+            let mut h = Hook::new(InputMethod::Telex, Some(model()));
+            h.enabled = false;
+            h.shortcuts_in_english = in_english;
+            run_script(&mut h, &parse_script(keys).unwrap(), false).string()
+        };
+        assert_eq!(run_off(false, "ko tieengs "), "ko tieengs ");
+        assert_eq!(run_off(true, "ko tieengs Dc VN. "), "không tieengs Được VIỆT NAM. ");
+        assert_eq!(run_off(true, "kox{bs} ab{bs}{bs}dc "), "không được ");
+        // Glued after punctuation, or inside a word: no expansion.
+        assert_eq!(run_off(true, "a.ko x-dc "), "a.ko x-dc ");
+        // Secure input and Command keys still pass untouched.
+        assert_eq!(run_off(true, "{secure}ko {/secure}"), "ko ");
+        assert_eq!(run_off(true, "k{cmd+v}o "), "ko ");
+        // Shortcuts switched off: nothing expands, whatever the option says.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.enabled = false;
+        h.shortcuts_in_english = true;
+        h.composer.shortcuts_enabled = false;
+        assert_eq!(run_script(&mut h, &parse_script("ko ").unwrap(), false).string(), "ko ");
+        // Paused by vietype's own window: nothing expands either.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.enabled = false;
+        h.paused = true;
+        h.shortcuts_in_english = true;
+        assert_eq!(run_script(&mut h, &parse_script("ko ").unwrap(), false).string(), "ko ");
+        // A password field gets the keys as typed.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.enabled = false;
+        h.shortcuts_in_english = true;
+        let mut p = PasswordField { password: true, asked: Vec::new() };
+        let mut sim = Sim::default();
+        for c in "ko ".chars() {
+            let d = h.handle_key_with(KeyIn { key: Key::Text(c), app: 1, ..KeyIn::default() }, &mut p);
+            sim.apply(Key::Text(c), &d);
+        }
+        assert_eq!(sim.string(), "ko ");
+        assert_eq!(h.passwords, 1);
+    }
+
+    #[test]
+    fn always_english_words_through_the_hook() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let base = run_script(&mut h, &parse_script("tooi ").unwrap(), false).string();
+        assert_eq!(base, "tôi ");
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.composer.always_english = Some(features::WordList::parse("tooi"));
+        assert_eq!(run_script(&mut h, &parse_script("tooi Tooi vieejt ").unwrap(), false).string(), "tooi Tooi việt ");
+        // Two Shift taps still turn it into Vietnamese.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.composer.always_english = Some(features::WordList::parse("tooi"));
+        assert_eq!(run_script(&mut h, &parse_script("tooi {flip}").unwrap(), false).string(), "tôi ");
+    }
+
+    #[test]
+    fn paused_hook_passes_everything() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.paused = true;
+        assert_eq!(run_script(&mut h, &parse_script("tieengs ko ").unwrap(), false).string(), "tieengs ko ");
+        assert_eq!(run_script(&mut h, &parse_script("aa{flip}").unwrap(), false).string(), "aa");
+        h.paused = false;
+        assert_eq!(run_script(&mut h, &parse_script("tieengs ").unwrap(), false).string(), "tiếng ");
     }
 
     #[test]

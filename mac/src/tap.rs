@@ -125,7 +125,7 @@ struct TapState {
     deaf: DeafWatch,
     /// Field probe (fix-field) and the Safari replacement path (fix-safari).
     ax: Ax,
-    /// Called (inside the callback) when Ctrl+Shift toggled the hook.
+    /// Called (inside the callback) when Ctrl+Shift or Option+Z toggled the hook.
     on_toggle: fn(bool),
 }
 
@@ -471,12 +471,18 @@ unsafe fn handle(st: &mut TapState, proxy: CGEventTapProxy, etype: CGEventType, 
         }
         kCGEventKeyDown => {
             st.last_key = Instant::now();
+            let flags = CGEventGetFlags(event);
+            let keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16;
+            let alt_only = flags & kCGEventFlagMaskAlternate != 0
+                && flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift) == 0;
             if CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0 {
+                // A held Option+Z toggle: no "Ω" repeats.
+                if st.hook.is_toggle_key(keycode, alt_only) {
+                    return ptr::null_mut();
+                }
                 st.hook.on_autorepeat();
                 return event;
             }
-            let flags = CGEventGetFlags(event);
-            let keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16;
             let mut buf = [0u16; 8];
             let mut len: UniCharCount = 0;
             CGEventKeyboardGetUnicodeString(event, buf.len(), &mut len, buf.as_mut_ptr());
@@ -488,12 +494,19 @@ unsafe fn handle(st: &mut TapState, proxy: CGEventTapProxy, etype: CGEventType, 
                 shortcut: flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate) != 0,
                 app: CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID),
                 secure: secure_input(),
+                keycode,
+                alt_only,
             };
             st.ax.note_app(k.app);
             let d = st.hook.handle_key_with(k, &mut st.ax);
             st.ax.last_out = Instant::now();
             let r = match d {
                 Decision::Pass => event,
+                Decision::Toggled(on) => {
+                    eprintln!("vietype: {} (Option+Z)", if on { "VI" } else { "EN" });
+                    (st.on_toggle)(on);
+                    ptr::null_mut()
+                }
                 Decision::Swallow(outs) => {
                     if st.verbose {
                         let filler = outs.contains(&Out::Char(crate::hook::FILLER));

@@ -1,6 +1,6 @@
 [package]
 name = "vietype-mac"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 description = "vietype for macOS: Vietnamese input (Telex, VNI) in the menu bar"

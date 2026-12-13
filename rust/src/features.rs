@@ -229,6 +229,165 @@ pub fn clean_expansion(text: &str) -> String {
     out.trim().to_string()
 }
 
+pub const MAX_ENGLISH_WORDS: usize = 500;
+
+// Words the user wants kept in English at word end ("Từ luôn giữ tiếng Anh").
+// Keys are folded with to_lower_invariant; the value is the word as the user wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WordList {
+    inner: HashMap<String, String>,
+}
+
+impl WordList {
+    pub fn new() -> Self {
+        Self {
+            inner: HashMap::new(),
+        }
+    }
+
+    fn fold(w: &str) -> String {
+        w.chars().map(to_lower_invariant).collect()
+    }
+
+    // True when the word is stored (new, or a new spelling of a word already there).
+    pub fn insert(&mut self, word: String) -> bool {
+        let w = word.trim().trim_start_matches('\u{FEFF}').trim();
+        if w.is_empty() {
+            return false;
+        }
+        let mut len = 0usize;
+        for c in w.chars() {
+            len += c.len_utf16();
+            if len > MAX_SHORTCUT_KEY || c.is_whitespace() || c.is_control() {
+                return false;
+            }
+        }
+        let key = Self::fold(w);
+        if !self.inner.contains_key(&key) && self.inner.len() >= MAX_ENGLISH_WORDS {
+            return false;
+        }
+        self.inner.insert(key, w.to_string());
+        true
+    }
+
+    pub fn contains(&self, word: &str) -> bool {
+        self.inner.contains_key(&Self::fold(word))
+    }
+
+    pub fn contains_chars(&self, chars: &[char]) -> bool {
+        if chars.is_empty() || self.inner.is_empty() {
+            return false;
+        }
+        let folded: String = chars.iter().copied().map(to_lower_invariant).collect();
+        self.inner.contains_key(&folded)
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    pub fn sorted_words(&self) -> Vec<String> {
+        let mut rows: Vec<(&String, &String)> = self.inner.iter().collect();
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        rows.into_iter().map(|(_, v)| v.clone()).collect()
+    }
+
+    // Reads words split by new lines, commas, semicolons and spaces; skips the bad ones.
+    pub fn parse(text: &str) -> Self {
+        let mut list = Self::new();
+        for token in text.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            if !token.is_empty() {
+                list.insert(token.to_string());
+            }
+        }
+        list
+    }
+
+    pub fn format(&self) -> String {
+        self.sorted_words().join("\n")
+    }
+}
+
+// The key that turns Vietnamese on and off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToggleHotkey {
+    #[default]
+    CtrlShift = 0,
+    AltZ = 1,
+}
+
+impl ToggleHotkey {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::AltZ,
+            _ => Self::CtrlShift,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+// The key tapped twice to flip the word just typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlipKeyMode {
+    #[default]
+    DoubleShift = 0,
+    DoubleCtrl = 1,
+    Off = 2,
+}
+
+impl FlipKeyMode {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::DoubleCtrl,
+            2 => Self::Off,
+            _ => Self::DoubleShift,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+// Gives a shortcut's text the case of what was typed: KO -> KHÔNG, Ko -> Không, ko -> không.
+pub fn apply_shortcut_case(typed: &[char], expansion: &str) -> String {
+    if typed.is_empty() || expansion.is_empty() {
+        return expansion.to_string();
+    }
+    let letters = typed.iter().filter(|c| c.is_alphabetic()).count();
+    if letters == 0 {
+        return expansion.to_string();
+    }
+    let all_upper = typed
+        .iter()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_uppercase());
+    if typed.len() >= 2 && all_upper {
+        return expansion.chars().flat_map(|c| c.to_uppercase()).collect();
+    }
+    let rest_lower = typed[1..]
+        .iter()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_lowercase());
+    if typed[0].is_uppercase() && rest_lower {
+        let mut it = expansion.chars();
+        let mut out = String::with_capacity(expansion.len() + 2);
+        if let Some(first) = it.next() {
+            out.extend(first.to_uppercase());
+        }
+        out.extend(it);
+        return out;
+    }
+    expansion.to_string()
+}
+
 pub fn draws_own_controls(window_class: &str) -> bool {
     if window_class.is_empty() {
         return false;

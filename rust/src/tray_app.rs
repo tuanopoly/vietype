@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use crate::crash_report::{self, ErrorInfo};
 use crate::engine::InputMethod;
-use crate::features::{self, AppStateTracker, HookWatch, ShortcutMap};
+use crate::features::{self, AppStateTracker, FlipKeyMode, HookWatch, ShortcutMap, ToggleHotkey, WordList};
 use crate::keyboard_hook::{self, KeyboardHook};
 use crate::lang_model::LangModel;
 use crate::shortcuts_dialog;
 use crate::update_check;
 use crate::usage::Usage;
+use crate::words_dialog;
 use crate::win32::{self, HANDLE, HICON, HINSTANCE, HWINEVENTHOOK, HWND, LPARAM, LRESULT, WPARAM};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -63,7 +64,6 @@ const CMD_TELEX: usize = 2;
 const CMD_VNI: usize = 3;
 const CMD_NEW_STYLE: usize = 4;
 const CMD_AUTO_DETECT: usize = 5;
-const CMD_FLIP: usize = 6;
 const CMD_PER_APP: usize = 7;
 const CMD_PASSWORD: usize = 8;
 const CMD_SHORTCUTS: usize = 9;
@@ -72,6 +72,13 @@ const CMD_STARTUP: usize = 11;
 const CMD_ABOUT: usize = 12;
 const CMD_EXIT: usize = 13;
 const CMD_UPDATE: usize = 14;
+const CMD_TOGGLE_CTRL_SHIFT: usize = 15;
+const CMD_TOGGLE_ALT_Z: usize = 16;
+const CMD_FLIP_SHIFT: usize = 17;
+const CMD_FLIP_CTRL: usize = 18;
+const CMD_FLIP_OFF: usize = 19;
+const CMD_SHORTCUTS_ENGLISH: usize = 20;
+const CMD_ENGLISH_WORDS: usize = 21;
 const ABOUT_COPY: i32 = 101;
 const ABOUT_OPEN: i32 = 102;
 
@@ -331,6 +338,7 @@ pub struct TrayApp {
     skip_next_click: bool,
     startup_checked: bool,
     shortcuts: ShortcutMap,
+    english_words: WordList,
 
     elevated: bool,
     own_integrity: i32,
@@ -395,6 +403,7 @@ impl TrayApp {
             skip_next_click: false,
             startup_checked: false,
             shortcuts: features::default_shortcuts(),
+            english_words: WordList::new(),
 
             elevated: is_elevated(),
             own_integrity,
@@ -450,6 +459,7 @@ impl TrayApp {
         self.load_settings();
         self.load_app_states();
         self.load_shortcuts();
+        self.load_english_words();
 
         let fg = unsafe { win32::GetForegroundWindow() };
         if let Some(initial_app) = self.get_real_app_exe(fg).0 {
@@ -538,7 +548,10 @@ impl TrayApp {
             self.add_or_update_tray(
                 true,
                 Some("vietype đang chạy"),
-                Some("Bấm Ctrl+Shift hoặc bấm vào biểu tượng để bật, tắt tiếng Việt. Bấm chuột phải để chọn Telex hay VNI."),
+                Some(&format!(
+                    "Bấm {} hoặc bấm vào biểu tượng để bật, tắt tiếng Việt. Bấm chuột phải để chọn Telex hay VNI.",
+                    toggle_name(self.hook.toggle_hotkey)
+                )),
             );
         }
 
@@ -732,17 +745,56 @@ impl TrayApp {
         if menu.is_null() {
             return;
         }
-        add_item(menu, CMD_ON, "Bật tiếng Việt\tCtrl+Shift", self.hook.enabled, true);
+        add_item(
+            menu,
+            CMD_ON,
+            &format!("Bật tiếng Việt ({})", toggle_name(self.hook.toggle_hotkey)),
+            self.hook.enabled,
+            true,
+        );
         add_sep(menu);
         add_item(menu, CMD_TELEX, "Telex", self.hook.method() == InputMethod::Telex, true);
         add_item(menu, CMD_VNI, "VNI", self.hook.method() == InputMethod::Vni, true);
         add_sep(menu);
         add_item(menu, CMD_NEW_STYLE, "Đặt dấu kiểu mới (oà, uý)", self.hook.new_style(), true);
         add_item(menu, CMD_AUTO_DETECT, "Tự nhận tiếng Anh và tiếng Việt", self.hook.auto_detect(), true);
-        add_item(menu, CMD_FLIP, "Bấm Shift hai lần để đổi chữ vừa gõ", self.hook.flip_key_enabled, true);
+        add_item(
+            menu,
+            CMD_ENGLISH_WORDS,
+            if self.elevated {
+                "Từ luôn giữ tiếng Anh... (không dùng khi chạy bằng quyền Administrator)"
+            } else {
+                "Từ luôn giữ tiếng Anh..."
+            },
+            false,
+            !self.elevated,
+        );
+        let toggle_menu = unsafe { win32::CreatePopupMenu() };
+        if !toggle_menu.is_null() {
+            let t = self.hook.toggle_hotkey;
+            add_item(toggle_menu, CMD_TOGGLE_CTRL_SHIFT, "Ctrl+Shift", t == ToggleHotkey::CtrlShift, true);
+            add_item(toggle_menu, CMD_TOGGLE_ALT_Z, "Alt+Z", t == ToggleHotkey::AltZ, true);
+            add_submenu(menu, toggle_menu, "Phím bật/tắt tiếng Việt");
+        }
+        let flip_menu = unsafe { win32::CreatePopupMenu() };
+        if !flip_menu.is_null() {
+            let f = self.hook.flip_mode;
+            add_item(flip_menu, CMD_FLIP_SHIFT, "Shift hai lần", f == FlipKeyMode::DoubleShift, true);
+            add_item(flip_menu, CMD_FLIP_CTRL, "Ctrl hai lần", f == FlipKeyMode::DoubleCtrl, true);
+            add_item(flip_menu, CMD_FLIP_OFF, "Tắt", f == FlipKeyMode::Off, true);
+            add_submenu(menu, flip_menu, "Phím đổi chữ vừa gõ");
+        }
         add_item(menu, CMD_PER_APP, "Nhớ bật/tắt theo từng ứng dụng", self.app_memory.enabled, true);
         add_item(menu, CMD_PASSWORD, "Để nguyên phím trong ô mật khẩu của trình duyệt", self.hook.password_check, true);
+        add_sep(menu);
         add_item(menu, CMD_SHORTCUTS, "Gõ tắt", self.hook.shortcuts_enabled(), true);
+        add_item(
+            menu,
+            CMD_SHORTCUTS_ENGLISH,
+            "Gõ tắt cả khi tắt tiếng Việt",
+            self.hook.shortcuts_in_english,
+            self.hook.shortcuts_enabled(),
+        );
         add_item(
             menu,
             CMD_EDIT_SHORTCUTS,
@@ -801,11 +853,32 @@ impl TrayApp {
                 self.save_settings();
                 self.refresh();
             }
-            CMD_FLIP => {
-                self.hook.flip_key_enabled = !self.hook.flip_key_enabled;
+            CMD_FLIP_SHIFT | CMD_FLIP_CTRL | CMD_FLIP_OFF => {
+                self.hook.flip_mode = match cmd {
+                    CMD_FLIP_SHIFT => FlipKeyMode::DoubleShift,
+                    CMD_FLIP_CTRL => FlipKeyMode::DoubleCtrl,
+                    _ => FlipKeyMode::Off,
+                };
                 self.save_settings();
                 self.refresh();
             }
+            CMD_TOGGLE_CTRL_SHIFT | CMD_TOGGLE_ALT_Z => {
+                self.hook.toggle_hotkey = if cmd == CMD_TOGGLE_ALT_Z {
+                    ToggleHotkey::AltZ
+                } else {
+                    ToggleHotkey::CtrlShift
+                };
+                self.hook.reset();
+                self.save_settings();
+                self.refresh();
+            }
+            CMD_SHORTCUTS_ENGLISH => {
+                self.hook.shortcuts_in_english = !self.hook.shortcuts_in_english;
+                self.hook.reset();
+                self.save_settings();
+                self.refresh();
+            }
+            CMD_ENGLISH_WORDS => self.edit_english_words(),
             CMD_PER_APP => {
                 self.app_memory.enabled = !self.app_memory.enabled;
                 self.save_settings();
@@ -974,6 +1047,39 @@ impl TrayApp {
             self.hook.set_shortcuts(map);
             save_shortcuts(&self.shortcuts);
         }
+    }
+
+    fn edit_english_words(&mut self) {
+        if self.elevated {
+            return;
+        }
+        let current = self.english_words.clone();
+        let hook_ptr = &mut self.hook as *mut KeyboardHook;
+        let mut pause = |on: bool| {
+            let h = unsafe { &mut *hook_ptr };
+            h.paused = on;
+            h.reset();
+        };
+        let updated = words_dialog::show(&current, &mut pause);
+        self.hook.paused = false;
+        if let Some(list) = updated {
+            self.english_words = list;
+            self.hook.set_always_english(self.english_words.clone());
+            self.hook.reset();
+            if let Ok(k) = win32::HkcuKey::create(SETTINGS_KEY) {
+                let _ = k.set_string("EnglishWords", &self.english_words.format());
+            }
+        }
+    }
+
+    fn load_english_words(&mut self) {
+        // Like the shortcut table, an elevated copy uses none: any program can write the key.
+        if self.elevated {
+            self.english_words = WordList::new();
+        } else if let Some(k) = win32::HkcuKey::open_read(SETTINGS_KEY) {
+            self.english_words = WordList::parse(&k.get_string("EnglishWords").unwrap_or_default());
+        }
+        self.hook.set_always_english(self.english_words.clone());
     }
 
     fn refresh(&mut self) {
@@ -1386,7 +1492,13 @@ impl TrayApp {
         );
         self.hook.set_new_style(read_bool("NewStyle", false));
         self.hook.set_auto_detect(read_bool("AutoRestore", true));
-        self.hook.flip_key_enabled = read_bool("FlipKey", true);
+        self.hook.flip_mode = match k.get_dword("FlipKeyMode") {
+            Some(v) => FlipKeyMode::from_i32(v),
+            None if read_bool("FlipKey", true) => FlipKeyMode::DoubleShift,
+            None => FlipKeyMode::Off,
+        };
+        self.hook.toggle_hotkey = ToggleHotkey::from_i32(k.get_dword("ToggleHotkey").unwrap_or(0));
+        self.hook.shortcuts_in_english = read_bool("ShortcutsInEnglish", false);
         self.app_memory.enabled = read_bool("PerApp", true);
         self.hook.set_shortcuts_enabled(read_bool("ShortcutsEnabled", true));
         self.hook.password_check = read_bool("PasswordCheck", true);
@@ -1416,7 +1528,10 @@ impl TrayApp {
             );
             let _ = k.set_dword("NewStyle", if self.hook.new_style() { 1 } else { 0 });
             let _ = k.set_dword("AutoRestore", if self.hook.auto_detect() { 1 } else { 0 });
-            let _ = k.set_dword("FlipKey", if self.hook.flip_key_enabled { 1 } else { 0 });
+            let _ = k.set_dword("FlipKey", if self.hook.flip_mode == FlipKeyMode::Off { 0 } else { 1 });
+            let _ = k.set_dword("FlipKeyMode", self.hook.flip_mode.as_i32());
+            let _ = k.set_dword("ToggleHotkey", self.hook.toggle_hotkey.as_i32());
+            let _ = k.set_dword("ShortcutsInEnglish", if self.hook.shortcuts_in_english { 1 } else { 0 });
             let _ = k.set_dword("PerApp", if self.app_memory.enabled { 1 } else { 0 });
             let _ = k.set_dword("ShortcutsEnabled", if self.hook.shortcuts_enabled() { 1 } else { 0 });
             let _ = k.set_dword("PasswordCheck", if self.hook.password_check { 1 } else { 0 });
@@ -1541,6 +1656,18 @@ fn add_item(menu: win32::HMENU, id: usize, text: &str, checked: bool, enabled: b
     }
     let w = win32::to_wide(text);
     unsafe { win32::AppendMenuW(menu, flags, id, w.as_ptr()) };
+}
+
+fn add_submenu(menu: win32::HMENU, sub: win32::HMENU, text: &str) {
+    let w = win32::to_wide(text);
+    unsafe { win32::AppendMenuW(menu, win32::MF_POPUP, sub as usize, w.as_ptr()) };
+}
+
+fn toggle_name(t: ToggleHotkey) -> &'static str {
+    match t {
+        ToggleHotkey::CtrlShift => "Ctrl+Shift",
+        ToggleHotkey::AltZ => "Alt+Z",
+    }
 }
 
 fn add_sep(menu: win32::HMENU) {

@@ -126,6 +126,7 @@ pub struct Composer {
     pub shortcuts_enabled: bool,
     pub shortcuts: Option<ShortcutMap>,
     pub model: Option<Arc<LangModel>>,
+    pub always_english: Option<crate::features::WordList>,
 
     word_buf: Vec<char>,
     raw_buf: Vec<char>,
@@ -175,6 +176,7 @@ impl Composer {
             shortcuts_enabled: true,
             shortcuts: None,
             model: None,
+            always_english: None,
 
             word_buf: Vec::with_capacity(MAX_KEYS + 4),
             raw_buf: Vec::with_capacity(MAX_KEYS + 4),
@@ -369,6 +371,7 @@ impl Composer {
         let mut prev_new_is_vi: Option<bool> = None;
         let mut has_undo = false;
         let mut cur_telex_vi_id = -2i32;
+        let mut kept_english = false;
         let model = self.model.clone();
 
         let expansion = if was_glued || self.forced || sep == '#' || sep == '\'' {
@@ -398,6 +401,16 @@ impl Composer {
             let _ = self.ctx.step(7.0, lang_model::INVALID);
         } else if self.pinned {
             let _ = self.ctx.step(lang_model::INVALID, 7.0);
+        } else if self
+            .always_english
+            .as_ref()
+            .is_some_and(|w| w.contains_chars(&self.raw_buf))
+        {
+            // A word on the user's English list: keep the keys, and leave the sentence
+            // score alone so the Vietnamese words around it are not pulled to English.
+            // The next word may not change it back either; only the flip key does.
+            output_src = BufKind::Raw;
+            kept_english = true;
         } else if model.is_none() {
             if !engine::is_valid_vietnamese(&self.word_buf) {
                 output_src = BufKind::Raw;
@@ -546,7 +559,7 @@ impl Composer {
             self.last_telex_model = model;
             self.last_choice = expansion.is_none() && !self.edited && eng_copy != telex_copy;
             self.last_fixable = true;
-            self.last_locked = false;
+            self.last_locked = kept_english;
 
             let out_differs_from_raw = output_str.is_some() || self.last_out_buf != self.raw_buf;
             if has_undo && out_differs_from_raw {
@@ -644,7 +657,55 @@ impl Composer {
         }
         map.get_chars(key_slice)
             .filter(|v| !v.is_empty())
-            .map(|v| v.to_string())
+            .map(|v| crate::features::apply_shortcut_case(key_slice, v))
+    }
+
+    // Shortcuts while Vietnamese is off ("Gõ tắt cả khi tắt tiếng Việt"): the keys go
+    // through as typed, and only a shortcut at word end changes the text.
+    pub fn english_letter(&mut self, ch: char) {
+        if self.dropped {
+            return;
+        }
+        if self.raw_buf.len() >= MAX_KEYS {
+            self.clear_word();
+            self.forget_last();
+            self.dropped = true;
+            return;
+        }
+        self.raw_buf.push(ch);
+        self.word_buf.push(ch);
+    }
+
+    pub fn english_backspace(&mut self) {
+        if self.word_buf.is_empty() {
+            self.clear_word();
+            self.forget_last();
+            return;
+        }
+        self.word_buf.pop();
+        self.raw_buf.pop();
+        if self.word_buf.is_empty() {
+            self.clear_word();
+        }
+    }
+
+    pub fn english_word_end(&mut self, sep: char) -> Option<Edit> {
+        let punct = sep == '.' || sep == '#' || sep == '\'';
+        let was_glued = self.glued;
+        self.glued = punct && (!self.word_buf.is_empty() || self.dropped || self.glued);
+        self.forget_last();
+        if self.word_buf.is_empty() {
+            self.dropped = false;
+            return None;
+        }
+        let expansion = if !was_glued && sep != '#' && sep != '\'' {
+            self.find_shortcut()
+        } else {
+            None
+        };
+        let edit = expansion.and_then(|exp| Edit::diff_chars_str(&self.word_buf, &exp));
+        self.clear_word();
+        edit
     }
 }
 

@@ -986,3 +986,313 @@ fn features_helpers_and_app_tracker() {
     assert_eq!(cleaned_198.encode_utf16().count(), 200);
     assert!(cleaned_198.ends_with('\u{1F600}'));
 }
+
+// ---------------------------------------------------------------- v0.9.0
+
+use vietype::features::{FlipKeyMode, ToggleHotkey, WordList};
+use vietype::shortcut_text;
+
+fn chars(s: &str) -> Vec<char> {
+    s.chars().collect()
+}
+
+#[test]
+fn word_list_rules() {
+    let mut w = WordList::new();
+    assert!(w.is_empty());
+    assert!(w.insert("  Hair ".into()));
+    assert!(w.insert("\u{FEFF}deadline".into()));
+    assert!(!w.insert("".into()));
+    assert!(!w.insert("   ".into()));
+    assert!(!w.insert("two words".into()));
+    assert!(!w.insert("tab\there".into()));
+    assert!(!w.insert("bell\u{7}".into()));
+    assert!(!w.insert("x".repeat(features::MAX_SHORTCUT_KEY + 1)));
+    assert!(w.insert("x".repeat(features::MAX_SHORTCUT_KEY)));
+    assert_eq!(w.len(), 3);
+    assert!(w.contains("hair") && w.contains("HAIR") && w.contains("Deadline"));
+    assert!(!w.contains("hai"));
+    assert!(w.contains_chars(&chars("hAiR")));
+    assert!(!w.contains_chars(&[]));
+    // A new spelling of a word already there replaces it and keeps one entry.
+    assert!(w.insert("HAIR".into()));
+    assert_eq!(w.len(), 3);
+    assert!(w.sorted_words().contains(&"HAIR".to_string()));
+
+    let mut full = WordList::new();
+    for i in 0..features::MAX_ENGLISH_WORDS {
+        assert!(full.insert(format!("w{}", i)));
+    }
+    assert_eq!(full.len(), features::MAX_ENGLISH_WORDS);
+    assert!(!full.insert("one-more".into()));
+    assert!(full.insert("W7".into()), "a word already there still updates when full");
+    assert_eq!(full.len(), features::MAX_ENGLISH_WORDS);
+
+    let p = WordList::parse("zoo, Apple;banana\r\n\u{FEFF}cherry\tdate  apple\n\n,;\nway-too-long-word-way-too-long-word");
+    assert_eq!(p.sorted_words(), vec!["apple", "banana", "cherry", "date", "zoo"]);
+    assert_eq!(p.format(), "apple\nbanana\ncherry\ndate\nzoo");
+    assert_eq!(WordList::parse(&p.format()), p);
+    let mixed = WordList::parse("b A c");
+    assert_eq!(mixed.sorted_words(), vec!["A", "b", "c"]);
+    assert_eq!(WordList::parse("").format(), "");
+}
+
+#[test]
+fn hotkey_and_flip_modes() {
+    assert_eq!(ToggleHotkey::default(), ToggleHotkey::CtrlShift);
+    assert_eq!(FlipKeyMode::default(), FlipKeyMode::DoubleShift);
+    for t in [ToggleHotkey::CtrlShift, ToggleHotkey::AltZ] {
+        assert_eq!(ToggleHotkey::from_i32(t.as_i32()), t);
+    }
+    for f in [FlipKeyMode::DoubleShift, FlipKeyMode::DoubleCtrl, FlipKeyMode::Off] {
+        assert_eq!(FlipKeyMode::from_i32(f.as_i32()), f);
+    }
+    assert_eq!(ToggleHotkey::AltZ.as_i32(), 1);
+    assert_eq!(FlipKeyMode::DoubleCtrl.as_i32(), 1);
+    assert_eq!(FlipKeyMode::Off.as_i32(), 2);
+    assert_eq!(ToggleHotkey::from_i32(7), ToggleHotkey::CtrlShift);
+    assert_eq!(ToggleHotkey::from_i32(-1), ToggleHotkey::CtrlShift);
+    assert_eq!(FlipKeyMode::from_i32(3), FlipKeyMode::DoubleShift);
+    assert_eq!(FlipKeyMode::from_i32(-1), FlipKeyMode::DoubleShift);
+}
+
+#[test]
+fn shortcut_case_follows_typed_keys() {
+    let c = |t: &str, e: &str| features::apply_shortcut_case(&chars(t), e);
+    assert_eq!(c("ko", "không"), "không");
+    assert_eq!(c("Ko", "không"), "Không");
+    assert_eq!(c("K", "không"), "Không");
+    assert_eq!(c("KO", "không"), "KHÔNG");
+    assert_eq!(c("VN", "Việt Nam"), "VIỆT NAM");
+    assert_eq!(c("Vn", "Việt Nam"), "Việt Nam");
+    assert_eq!(c("vn", "Việt Nam"), "Việt Nam");
+    assert_eq!(c("MN", "mọi người"), "MỌI NGƯỜI");
+    assert_eq!(c("Mn", "mọi người"), "Mọi người");
+    assert_eq!(c("kO", "không"), "không");
+    assert_eq!(c("/h3", "xin chào"), "xin chào");
+    assert_eq!(c("/H", "xin chào"), "XIN CHÀO");
+    assert_eq!(c("/h", "xin chào"), "xin chào");
+    assert_eq!(c("/HI", "xin chào"), "XIN CHÀO");
+    assert_eq!(c("K2", "không"), "KHÔNG");
+    assert_eq!(c("123", "một hai ba"), "một hai ba");
+    assert_eq!(c("", "không"), "không");
+    assert_eq!(c("KO", ""), "");
+    assert_eq!(c("Dc", "đi chơi"), "Đi chơi");
+    assert_eq!(c("DC", "ß"), "SS");
+
+    let mut comp = new_composer(true);
+    assert_eq!(type_keys(&mut comp, "ko Ko KO dc DC "), "không Không KHÔNG được ĐƯỢC ");
+    let mut plain = new_composer(false);
+    assert_eq!(type_keys(&mut plain, "Vn vn VN "), "Việt Nam Việt Nam VIỆT NAM ");
+}
+
+#[test]
+fn always_english_words_keep_their_keys() {
+    let base = type_keys(&mut new_composer(true), "hair ");
+    assert_eq!(base, "hải ");
+    let list = WordList::parse("hair\nTest");
+    let with_list = || {
+        let mut c = new_composer(true);
+        c.always_english = Some(list.clone());
+        c
+    };
+    assert_eq!(type_keys(&mut with_list(), "hair "), "hair ");
+    assert_eq!(type_keys(&mut with_list(), "HAIR "), "HAIR ");
+    // Double-tap flip still gives the Vietnamese reading.
+    assert_eq!(type_keys(&mut with_list(), "hair ^"), "hải ");
+    // The list does not pull the words around it to English.
+    assert_eq!(type_keys(&mut with_list(), "em hair tooi "), "em hair tôi ");
+    assert_eq!(
+        type_keys(&mut with_list(), "hair anh tooi"),
+        type_keys(&mut new_composer(true), "xx anh tooi").replacen("xx", "hair", 1)
+    );
+    // Shortcuts, a pinned word, a flipped word and detection off still win.
+    let mut sc = with_list();
+    let mut m = ShortcutMap::new();
+    m.insert("hair".into(), "tóc".into());
+    sc.shortcuts = Some(m);
+    assert_eq!(type_keys(&mut sc, "hair "), "tóc ");
+    assert_eq!(type_keys(&mut with_list(), "hair^ "), "hair ");
+    let mut off = with_list();
+    off.auto_detect = false;
+    assert_eq!(type_keys(&mut off, "hair "), "hải ");
+    // Also without the tables.
+    let mut no_model = new_composer(false);
+    no_model.always_english = Some(list.clone());
+    assert_eq!(type_keys(&mut no_model, "hair "), "hair ");
+    // An empty list changes nothing.
+    let mut empty = new_composer(true);
+    empty.always_english = Some(WordList::new());
+    assert_eq!(type_keys(&mut empty, "hair "), base);
+}
+
+fn english_type(c: &mut Composer, keys: &str) -> String {
+    let mut text: Vec<char> = Vec::new();
+    for k in keys.chars() {
+        match k {
+            ' ' | '.' | '#' | '\'' | '\n' => {
+                let e = c.english_word_end(k);
+                apply(&mut text, e);
+                text.push(k);
+            }
+            '<' => {
+                c.english_backspace();
+                text.pop();
+            }
+            _ => {
+                c.english_letter(k);
+                text.push(k);
+            }
+        }
+    }
+    text.into_iter().collect()
+}
+
+#[test]
+fn english_mode_shortcuts() {
+    let mut c = new_composer(true);
+    c.english_letter('k');
+    c.english_letter('o');
+    assert_eq!(c.word(), "ko");
+    assert_eq!(
+        c.english_word_end(' '),
+        Some(Edit { backspaces: 1, text: "hông".into() })
+    );
+    assert_eq!(c.word_length(), 0);
+    assert_eq!(c.english_word_end(' '), None);
+
+    let run = |keys: &str| english_type(&mut new_composer(true), keys);
+    assert_eq!(run("ko "), "không ");
+    assert_eq!(run("Ko KO "), "Không KHÔNG ");
+    assert_eq!(run("hello vn world\n"), "hello Việt Nam world\n");
+    assert_eq!(run("kox< "), "không ");
+    assert_eq!(run("k<<ko "), "không ");
+    assert_eq!(run("kox "), "kox ");
+    // No Telex in English mode.
+    assert_eq!(run("tieengs "), "tieengs ");
+    // Glued to a dot, or ended by # or ', no shortcut.
+    assert_eq!(run("a.ko "), "a.ko ");
+    assert_eq!(run("ko# "), "ko# ");
+    assert_eq!(run("ko'"), "ko'");
+    assert_eq!(run("ko."), "không.");
+    // Too long a word is dropped until the next word end.
+    let long = "x".repeat(70);
+    assert_eq!(run(&format!("{} ko ", long)), format!("{} không ", long));
+    // Shortcuts off.
+    let mut off = new_composer(true);
+    off.shortcuts_enabled = false;
+    assert_eq!(english_type(&mut off, "ko "), "ko ");
+    // Nothing remembered for a flip.
+    let mut f = new_composer(true);
+    english_type(&mut f, "hair ");
+    assert_eq!(f.flip(), None);
+}
+
+#[test]
+fn shortcut_files_round_trip() {
+    let mut map = ShortcutMap::new();
+    map.insert("ko".into(), "không".into());
+    map.insert("VN".into(), "Việt Nam".into());
+    map.insert("q\"t".into(), "say \"hi\" \\ there".into());
+    map.insert("/h".into(), "xin chào 🙂".into());
+
+    let text = shortcut_text::export_text(&map);
+    assert!(!text.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let s = String::from_utf8(text.clone()).unwrap();
+    assert!(s.contains("ko = không\n") && s.contains("VN = Việt Nam\n"));
+    let back = shortcut_text::import(&text);
+    assert!(!back.from_windows);
+    assert_eq!(back.skipped, 0);
+    assert_eq!(shortcut_text::rows_to_map(&back.pairs).sorted_entries(), map.sorted_entries());
+
+    let reg = shortcut_text::export_reg(&map);
+    assert_eq!(&reg[..2], &[0xFF, 0xFE]);
+    let reg_text = shortcut_text::decode(&reg);
+    assert!(reg_text.starts_with(
+        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts]\r\n"
+    ));
+    assert!(reg_text.contains("\"q\\\"t\"=\"say \\\"hi\\\" \\\\ there\"\r\n"));
+    let back = shortcut_text::import(&reg);
+    assert!(back.from_windows);
+    assert_eq!(back.skipped, 0);
+    assert_eq!(shortcut_text::rows_to_map(&back.pairs).sorted_entries(), map.sorted_entries());
+
+    // What `reg export HKCU\Software\vietype` writes: other sections and values are left out.
+    let full = "Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\vietype]\r\n\"Method\"=\"vni\"\r\n\"Enabled\"=dword:00000001\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\vietype\\Apps]\r\n\"Code.exe\"=dword:00000000\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts]\r\n\"ko\"=\"không\"\r\n\"bad\"=dword:00000001\r\n\
+        \"two words\"=\"x\"\r\n\"a=b\"=\"x\"\r\n\"empty\"=\"\"\r\n@=\"default\"\r\n\"dc\"=\"được\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\vietype\\Usage]\r\n\"2026-12-05\"=\"0.6.0 1 2 3 4\"\r\n";
+    let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+        .chain(full.encode_utf16())
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let im = shortcut_text::import(&utf16);
+    assert!(im.from_windows);
+    assert_eq!(im.pairs, vec![("ko".to_string(), "không".to_string()), ("dc".to_string(), "được".to_string())]);
+    assert_eq!(im.skipped, 4);
+    // REGEDIT4, UTF-8, no BOM.
+    let old = full.replace("Windows Registry Editor Version 5.00", "REGEDIT4");
+    assert_eq!(shortcut_text::import(old.as_bytes()).pairs.len(), 2);
+    // A .reg file with no vietype shortcuts.
+    let none = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\vietype]\r\n\"Method\"=\"vni\"\r\n";
+    let im = shortcut_text::import(none.as_bytes());
+    assert!(im.from_windows && im.pairs.is_empty());
+
+    // Text: tab tables, UTF-16 BE and LE without a BOM, bad lines.
+    let t = "ko\tkhông\n\n  vn = Việt Nam  \nno separator\n = no key\nk2 =   \nsp ace = x\r\nlast=một = hai";
+    let im = shortcut_text::import(t.as_bytes());
+    assert_eq!(
+        im.pairs,
+        vec![
+            ("ko".to_string(), "không".to_string()),
+            ("vn".to_string(), "Việt Nam".to_string()),
+            ("last".to_string(), "một = hai".to_string()),
+        ]
+    );
+    assert_eq!(im.skipped, 4);
+    let be: Vec<u8> = "ko = không\n".encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+    assert_eq!(shortcut_text::import(&be).pairs, vec![("ko".to_string(), "không".to_string())]);
+    let le: Vec<u8> = "ko = không\n".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    assert_eq!(shortcut_text::import(&le).pairs, vec![("ko".to_string(), "không".to_string())]);
+    let bom8 = [&[0xEF, 0xBB, 0xBF][..], "ko = không".as_bytes()].concat();
+    assert_eq!(shortcut_text::import(&bom8).pairs.len(), 1);
+    assert!(shortcut_text::import(b"").pairs.is_empty());
+    let long_val = format!("k = {}", "a".repeat(features::MAX_EXPANSION + 1));
+    assert_eq!(shortcut_text::import(long_val.as_bytes()).skipped, 1);
+
+    // A key with = cannot be written as text.
+    let mut eq = ShortcutMap::new();
+    eq.insert("a=b".into(), "x".into());
+    eq.insert("ok".into(), "y".into());
+    assert_eq!(String::from_utf8(shortcut_text::export_text(&eq)).unwrap(), "ok = y\n");
+
+    // Merge into the dialog's rows.
+    let mut rows = features::default_shortcuts().sorted_entries();
+    let m = shortcut_text::merge_rows(
+        &mut rows,
+        &[
+            ("KO".to_string(), "không có".to_string()),
+            ("dc".to_string(), "được".to_string()),
+            ("new".to_string(), "mới".to_string()),
+        ],
+    );
+    assert_eq!((m.added, m.updated, m.same, m.over_limit), (1, 1, 1, 0));
+    assert_eq!(rows.len(), 7);
+    assert!(rows.contains(&("KO".to_string(), "không có".to_string())));
+    assert!(!rows.iter().any(|(k, _)| k == "ko"));
+    let mut big: Vec<(String, String)> = (0..features::MAX_SHORTCUTS).map(|i| (format!("k{}", i), "v".to_string())).collect();
+    let m = shortcut_text::merge_rows(&mut big, &[("k1".into(), "w".into()), ("extra".into(), "x".into())]);
+    assert_eq!((m.added, m.updated, m.over_limit), (0, 1, 1));
+    assert_eq!(big.len(), features::MAX_SHORTCUTS);
+
+    let map = shortcut_text::rows_to_map(&[
+        (" ko ".to_string(), "không".to_string()),
+        ("KO".to_string(), "later".to_string()),
+        ("".to_string(), "x".to_string()),
+        ("e".to_string(), "  ".to_string()),
+    ]);
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get("ko"), Some("không"));
+}

@@ -34,10 +34,11 @@
 use std::cell::RefCell;
 
 use vietype::engine::InputMethod;
+use vietype::features::{FlipKeyMode, ToggleHotkey};
 
 use crate::objc::{self, class, msg0, msg1, msg2, msg3, nsstring, sel, Bool, ClassDecl, Id, Imp, NSInteger, NSPoint, NSRect, NSSize, Sel, NIL, NO, YES};
 use crate::state::{self, AppState, Changes};
-use crate::{about, app, login_item, onboarding, shortcuts_window, ui, update};
+use crate::{about, app, english_words_window, login_item, onboarding, shortcuts_window, ui, update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(isize)]
@@ -48,7 +49,8 @@ pub enum Cmd {
     Vni,
     NewStyle,
     AutoDetect,
-    Flip,
+    /// Submenu "Phím đổi chữ vừa gõ": FlipShift, FlipCtrl, FlipOff.
+    FlipMenu,
     PerApp,
     Shortcuts,
     EditShortcuts,
@@ -59,16 +61,25 @@ pub enum Cmd {
     SecureStuck,
     SecureHint,
     UpdateAvailable,
+    /// Submenu "Phím bật/tắt": HotkeyCtrlShift, HotkeyAltZ.
+    HotkeyMenu,
+    HotkeyCtrlShift,
+    HotkeyAltZ,
+    FlipShift,
+    FlipCtrl,
+    FlipOff,
+    ShortcutsInEnglish,
+    EnglishWords,
 }
 
-pub const ALL: [Cmd; 17] = [
+pub const ALL: [Cmd; 25] = [
     Cmd::Problem,
     Cmd::On,
     Cmd::Telex,
     Cmd::Vni,
     Cmd::NewStyle,
     Cmd::AutoDetect,
-    Cmd::Flip,
+    Cmd::FlipMenu,
     Cmd::PerApp,
     Cmd::Shortcuts,
     Cmd::EditShortcuts,
@@ -79,18 +90,44 @@ pub const ALL: [Cmd; 17] = [
     Cmd::SecureStuck,
     Cmd::SecureHint,
     Cmd::UpdateAvailable,
+    Cmd::HotkeyMenu,
+    Cmd::HotkeyCtrlShift,
+    Cmd::HotkeyAltZ,
+    Cmd::FlipShift,
+    Cmd::FlipCtrl,
+    Cmd::FlipOff,
+    Cmd::ShortcutsInEnglish,
+    Cmd::EnglishWords,
 ];
 
 /// Menu groups, top to bottom, separated by lines. The first group holds
 /// the status lines; its separator hides when none of them shows.
 pub const GROUPS: [&[Cmd]; 6] = [
     &[Cmd::Problem, Cmd::SecureStuck, Cmd::SecureHint, Cmd::UpdateAvailable],
-    &[Cmd::On],
+    &[Cmd::On, Cmd::HotkeyMenu],
     &[Cmd::Telex, Cmd::Vni],
-    &[Cmd::NewStyle, Cmd::AutoDetect, Cmd::Flip, Cmd::PerApp, Cmd::Shortcuts, Cmd::EditShortcuts],
+    &[
+        Cmd::NewStyle,
+        Cmd::AutoDetect,
+        Cmd::EnglishWords,
+        Cmd::FlipMenu,
+        Cmd::PerApp,
+        Cmd::Shortcuts,
+        Cmd::ShortcutsInEnglish,
+        Cmd::EditShortcuts,
+    ],
     &[Cmd::StartAtLogin, Cmd::UpdateCheck],
     &[Cmd::About, Cmd::Quit],
 ];
+
+/// The items of a submenu line (radio choices); empty for other lines.
+pub fn submenu(cmd: Cmd) -> &'static [Cmd] {
+    match cmd {
+        Cmd::HotkeyMenu => &[Cmd::HotkeyCtrlShift, Cmd::HotkeyAltZ],
+        Cmd::FlipMenu => &[Cmd::FlipShift, Cmd::FlipCtrl, Cmd::FlipOff],
+        _ => &[],
+    }
+}
 
 /// Things the menu shows that are not in AppState.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,11 +160,19 @@ impl Cmd {
         match self {
             Cmd::Problem => "vietype chưa có quyền Trợ năng, chưa gõ được. Bấm để xem cách bật",
             Cmd::On => "Bật tiếng Việt (Control+Shift)",
+            Cmd::HotkeyMenu => "Phím bật/tắt",
+            Cmd::HotkeyCtrlShift => "Control+Shift",
+            Cmd::HotkeyAltZ => "Option+Z",
+            Cmd::FlipMenu => "Phím đổi chữ vừa gõ",
+            Cmd::FlipShift => "Shift hai lần",
+            Cmd::FlipCtrl => "Control hai lần",
+            Cmd::FlipOff => "Tắt",
+            Cmd::ShortcutsInEnglish => "Gõ tắt cả khi tắt tiếng Việt",
+            Cmd::EnglishWords => "Từ luôn giữ tiếng Anh…",
             Cmd::Telex => "Telex",
             Cmd::Vni => "VNI",
             Cmd::NewStyle => "Đặt dấu kiểu mới (oà, uý)",
             Cmd::AutoDetect => "Tự nhận tiếng Anh và tiếng Việt",
-            Cmd::Flip => "Bấm Shift hai lần để đổi chữ vừa gõ",
             Cmd::PerApp => "Nhớ bật/tắt theo từng ứng dụng",
             Cmd::Shortcuts => "Gõ tắt",
             Cmd::EditShortcuts => "Sửa gõ tắt...",
@@ -170,17 +215,30 @@ pub fn line(cmd: Cmd, s: &AppState, x: &Extra) -> Line {
             (Some((v, _)), true) => l.title = format!("Có bản vietype mới: {}. Bấm để tải về", v),
             _ => l.visible = false,
         },
-        Cmd::On => l.checked = s.enabled,
+        Cmd::On => {
+            l.checked = s.enabled;
+            if s.toggle_hotkey == ToggleHotkey::AltZ {
+                l.title = "Bật tiếng Việt (Option+Z)".to_string();
+            }
+        }
+        Cmd::HotkeyCtrlShift => l.checked = s.toggle_hotkey == ToggleHotkey::CtrlShift,
+        Cmd::HotkeyAltZ => l.checked = s.toggle_hotkey == ToggleHotkey::AltZ,
+        Cmd::FlipShift => l.checked = s.flip_key_mode == FlipKeyMode::DoubleShift,
+        Cmd::FlipCtrl => l.checked = s.flip_key_mode == FlipKeyMode::DoubleCtrl,
+        Cmd::FlipOff => l.checked = s.flip_key_mode == FlipKeyMode::Off,
+        Cmd::ShortcutsInEnglish => {
+            l.checked = s.shortcuts_in_english;
+            l.enabled = s.shortcuts_enabled;
+        }
         Cmd::Telex => l.checked = s.method == InputMethod::Telex,
         Cmd::Vni => l.checked = s.method == InputMethod::Vni,
         Cmd::NewStyle => l.checked = s.new_style,
         Cmd::AutoDetect => l.checked = s.auto_detect,
-        Cmd::Flip => l.checked = s.flip_key,
         Cmd::PerApp => l.checked = s.per_app,
         Cmd::Shortcuts => l.checked = s.shortcuts_enabled,
         Cmd::StartAtLogin => l.checked = x.login_on,
         Cmd::UpdateCheck => l.checked = s.update_check,
-        Cmd::EditShortcuts | Cmd::About | Cmd::Quit => {}
+        Cmd::EditShortcuts | Cmd::EnglishWords | Cmd::HotkeyMenu | Cmd::FlipMenu | Cmd::About | Cmd::Quit => {}
     }
     l
 }
@@ -395,7 +453,12 @@ pub fn apply(cmd: Cmd, s: &mut AppState) -> bool {
         Cmd::Vni => s.method = InputMethod::Vni,
         Cmd::NewStyle => s.new_style = !s.new_style,
         Cmd::AutoDetect => s.auto_detect = !s.auto_detect,
-        Cmd::Flip => s.flip_key = !s.flip_key,
+        Cmd::HotkeyCtrlShift => s.toggle_hotkey = ToggleHotkey::CtrlShift,
+        Cmd::HotkeyAltZ => s.toggle_hotkey = ToggleHotkey::AltZ,
+        Cmd::FlipShift => s.flip_key_mode = FlipKeyMode::DoubleShift,
+        Cmd::FlipCtrl => s.flip_key_mode = FlipKeyMode::DoubleCtrl,
+        Cmd::FlipOff => s.flip_key_mode = FlipKeyMode::Off,
+        Cmd::ShortcutsInEnglish => s.shortcuts_in_english = !s.shortcuts_in_english,
         Cmd::PerApp => s.per_app = !s.per_app,
         Cmd::Shortcuts => s.shortcuts_enabled = !s.shortcuts_enabled,
         Cmd::UpdateCheck => s.update_check = !s.update_check,
@@ -416,6 +479,7 @@ fn run_command(cmd: Cmd) {
     match cmd {
         Cmd::Problem => onboarding::show(),
         Cmd::EditShortcuts => shortcuts_window::open(),
+        Cmd::EnglishWords => english_words_window::open(),
         Cmd::StartAtLogin => {
             let on = !login_item::is_enabled();
             let result = login_item::set_enabled(on);
@@ -566,7 +630,18 @@ pub fn install() {
             }
             for &c in g.iter() {
                 let key = if c == Cmd::Quit { "q" } else { "" };
-                items.push((c, add_item(menu, target, c, key)));
+                let item = add_item(menu, target, c, key);
+                items.push((c, item));
+                let children = submenu(c);
+                if !children.is_empty() {
+                    let sub: Id = msg1(msg0::<Id>(class("NSMenu"), sel("alloc")), sel("initWithTitle:"), nsstring(c.title()));
+                    msg1::<(), Bool>(sub, sel("setAutoenablesItems:"), NO);
+                    for &k in children {
+                        items.push((k, add_item(sub, target, k, "")));
+                    }
+                    msg1::<(), Id>(item, sel("setSubmenu:"), sub);
+                    objc::release(sub); // the item keeps it
+                }
             }
         }
         msg1::<(), Id>(item, sel("setMenu:"), menu);
@@ -713,13 +788,14 @@ mod tests {
             assert!(!c.title().is_empty());
         }
         assert_eq!(Cmd::from_tag(0), None);
-        // Every command is in exactly one group.
-        let mut n = 0;
+        // Every command is in exactly one group or one submenu.
+        let subs: Vec<Cmd> = GROUPS.iter().flat_map(|g| g.iter()).flat_map(|&c| submenu(c).iter().copied()).collect();
         for c in ALL {
-            assert_eq!(GROUPS.iter().filter(|g| g.contains(&c)).count(), 1, "{:?}", c);
-            n += 1;
+            let n = GROUPS.iter().filter(|g| g.contains(&c)).count() + subs.iter().filter(|&&k| k == c).count();
+            assert_eq!(n, 1, "{:?}", c);
+            assert!(submenu(c).iter().all(|k| submenu(*k).is_empty()), "one level only");
         }
-        assert_eq!(n, GROUPS.iter().map(|g| g.len()).sum::<usize>());
+        assert_eq!(ALL.len(), GROUPS.iter().map(|g| g.len()).sum::<usize>() + subs.len());
     }
 
     #[test]
@@ -730,13 +806,16 @@ mod tests {
             titles(&s, &x),
             [
                 "Bật tiếng Việt (Control+Shift)",
+                "Phím bật/tắt",
                 "Telex",
                 "VNI",
                 "Đặt dấu kiểu mới (oà, uý)",
                 "Tự nhận tiếng Anh và tiếng Việt",
-                "Bấm Shift hai lần để đổi chữ vừa gõ",
+                "Từ luôn giữ tiếng Anh…",
+                "Phím đổi chữ vừa gõ",
                 "Nhớ bật/tắt theo từng ứng dụng",
                 "Gõ tắt",
+                "Gõ tắt cả khi tắt tiếng Việt",
                 "Sửa gõ tắt...",
                 "Khởi động cùng macOS",
                 "Tự kiểm tra bản mới",
@@ -745,12 +824,25 @@ mod tests {
             ]
         );
         assert!(!any_status_line(&s, &x));
-        // Windows defaults: on, Telex, auto, flip, per-app, shortcuts, update.
+        // Windows defaults: on, Telex, auto, per-app, shortcuts, update,
+        // Control+Shift toggles, two Shift taps flip.
         let checked: Vec<Cmd> = ALL.iter().copied().filter(|&c| line(c, &s, &x).checked).collect();
         assert_eq!(
             checked,
-            [Cmd::On, Cmd::Telex, Cmd::AutoDetect, Cmd::Flip, Cmd::PerApp, Cmd::Shortcuts, Cmd::UpdateCheck]
+            [
+                Cmd::On,
+                Cmd::Telex,
+                Cmd::AutoDetect,
+                Cmd::PerApp,
+                Cmd::Shortcuts,
+                Cmd::UpdateCheck,
+                Cmd::HotkeyCtrlShift,
+                Cmd::FlipShift
+            ]
         );
+        let sub = |c: Cmd| submenu(c).iter().map(|&k| line(k, &s, &x).title).collect::<Vec<_>>();
+        assert_eq!(sub(Cmd::HotkeyMenu), ["Control+Shift", "Option+Z"]);
+        assert_eq!(sub(Cmd::FlipMenu), ["Shift hai lần", "Control hai lần", "Tắt"]);
     }
 
     #[test]
@@ -769,7 +861,7 @@ mod tests {
         for (c, get) in [
             (Cmd::NewStyle, (|s: &AppState| s.new_style) as fn(&AppState) -> bool),
             (Cmd::AutoDetect, |s| s.auto_detect),
-            (Cmd::Flip, |s| s.flip_key),
+            (Cmd::ShortcutsInEnglish, |s| s.shortcuts_in_english),
             (Cmd::PerApp, |s| s.per_app),
             (Cmd::Shortcuts, |s| s.shortcuts_enabled),
             (Cmd::UpdateCheck, |s| s.update_check),
@@ -779,11 +871,48 @@ mod tests {
             assert_eq!(get(&s), !before, "{:?}", c);
             assert_eq!(line(c, &s, &x).checked, !before, "{:?}", c);
         }
-        for c in [Cmd::About, Cmd::Quit, Cmd::Problem, Cmd::EditShortcuts, Cmd::StartAtLogin, Cmd::UpdateAvailable] {
+        for c in [
+            Cmd::About,
+            Cmd::Quit,
+            Cmd::Problem,
+            Cmd::EditShortcuts,
+            Cmd::EnglishWords,
+            Cmd::HotkeyMenu,
+            Cmd::FlipMenu,
+            Cmd::StartAtLogin,
+            Cmd::UpdateAvailable,
+        ] {
             assert!(!apply(c, &mut s), "{:?}", c);
         }
         let x = Extra { login_on: true, ..Extra::default() };
         assert!(line(Cmd::StartAtLogin, &s, &x).checked);
+    }
+
+    #[test]
+    fn hotkey_and_flip_choices_are_radio_items() {
+        let mut s = AppState::default();
+        let x = Extra::default();
+        assert!(apply(Cmd::HotkeyAltZ, &mut s));
+        assert_eq!(s.toggle_hotkey, ToggleHotkey::AltZ);
+        assert_eq!(line(Cmd::On, &s, &x).title, "Bật tiếng Việt (Option+Z)");
+        assert!(line(Cmd::HotkeyAltZ, &s, &x).checked && !line(Cmd::HotkeyCtrlShift, &s, &x).checked);
+        assert!(apply(Cmd::HotkeyCtrlShift, &mut s));
+        assert_eq!(line(Cmd::On, &s, &x).title, "Bật tiếng Việt (Control+Shift)");
+        for (c, m) in [
+            (Cmd::FlipCtrl, FlipKeyMode::DoubleCtrl),
+            (Cmd::FlipOff, FlipKeyMode::Off),
+            (Cmd::FlipShift, FlipKeyMode::DoubleShift),
+        ] {
+            assert!(apply(c, &mut s));
+            assert_eq!(s.flip_key_mode, m);
+            let marks: Vec<bool> = submenu(Cmd::FlipMenu).iter().map(|&k| line(k, &s, &x).checked).collect();
+            assert_eq!(marks.iter().filter(|&&b| b).count(), 1, "{:?}", c);
+            assert!(line(c, &s, &x).checked);
+        }
+        // "Gõ tắt cả khi tắt tiếng Việt" needs shortcuts on.
+        assert!(line(Cmd::ShortcutsInEnglish, &s, &x).enabled);
+        s.shortcuts_enabled = false;
+        assert!(!line(Cmd::ShortcutsInEnglish, &s, &x).enabled);
     }
 
     #[test]

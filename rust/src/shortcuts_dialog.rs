@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::features::{self, ShortcutMap};
+use crate::shortcut_text;
 use crate::win32::{self, HFONT, HWND, LPARAM, LRESULT, WPARAM};
 
 const DLG_CLASS: &str = "VietypeShortcutsDialog";
@@ -19,6 +20,13 @@ const IDC_APPLY_BTN: usize = 106;
 const IDC_DELETE_BTN: usize = 107;
 const IDC_SAVE_BTN: usize = 108;
 const IDC_CANCEL_BTN: usize = 109;
+const IDC_RESTORE_BTN: usize = 110;
+const IDC_IMPORT_BTN: usize = 111;
+const IDC_EXPORT_BTN: usize = 112;
+
+const TITLE: &str = "Sửa gõ tắt";
+const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+const PATH_CHARS: usize = 1024;
 
 const EM_GETLINE: u32 = 0x00C4;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
@@ -39,6 +47,9 @@ struct DialogState<'a> {
     delete_btn: HWND,
     save_btn: HWND,
     cancel_btn: HWND,
+    restore_btn: HWND,
+    import_btn: HWND,
+    export_btn: HWND,
     rows: Vec<(String, String)>,
     pause_typing: &'a mut dyn FnMut(bool),
     result: Option<ShortcutMap>,
@@ -149,7 +160,7 @@ fn layout_controls(st: &DialogState) {
     let edit_h = scale(24, d);
     let lbl_h = scale(18, d);
     let btn_h = scale(28, d);
-    let footer_h = btn_h + pad * 2;
+    let footer_h = btn_h * 2 + gap + pad * 2;
     let editor_row_h = lbl_h + scale(2, d) + edit_h + pad;
 
     let list_y = pad + hint_h + gap;
@@ -185,6 +196,13 @@ fn layout_controls(st: &DialogState) {
             1,
         );
 
+        let tools_y = h - pad - btn_h * 2 - gap;
+        let restore_w = scale(132, d);
+        let file_w = scale(108, d);
+        win32::MoveWindow(st.restore_btn, pad, tools_y, restore_w, btn_h, 1);
+        win32::MoveWindow(st.import_btn, pad + restore_w + gap, tools_y, file_w, btn_h, 1);
+        win32::MoveWindow(st.export_btn, pad + restore_w + gap + file_w + gap, tools_y, file_w, btn_h, 1);
+
         let foot_y = h - pad - btn_h;
         let del_w = scale(88, d);
         let save_w = scale(80, d);
@@ -204,9 +222,185 @@ fn layout_controls(st: &DialogState) {
 
 fn show_warning(owner: HWND, msg: &str) {
     let mw = win32::to_wide(msg);
-    let tw = win32::to_wide("Sửa gõ tắt");
+    let tw = win32::to_wide(TITLE);
     unsafe {
         win32::MessageBoxW(owner, mw.as_ptr(), tw.as_ptr(), win32::MB_OK | win32::MB_ICONWARNING);
+    }
+}
+
+fn show_info(owner: HWND, msg: &str) {
+    let mw = win32::to_wide(msg);
+    let tw = win32::to_wide(TITLE);
+    unsafe {
+        win32::MessageBoxW(owner, mw.as_ptr(), tw.as_ptr(), win32::MB_OK | win32::MB_ICONINFORMATION);
+    }
+}
+
+fn reload_list(st: &mut DialogState) {
+    unsafe {
+        win32::SendMessageW(st.list, win32::LVM_DELETEALLITEMS, 0, 0);
+    }
+    for (idx, (k, v)) in st.rows.iter().enumerate() {
+        insert_lv_row(st.list, idx, k, v);
+    }
+    st.updating_inputs = true;
+    set_edit_text(st.key_edit, "");
+    set_edit_text(st.val_edit, "");
+    st.updating_inputs = false;
+}
+
+fn on_restore(st: &mut DialogState) {
+    let defaults = features::default_shortcuts();
+    let msg = format!(
+        "Thay cả danh sách bằng {} gõ tắt mặc định? Danh sách chỉ đổi hẳn khi bạn bấm Lưu.",
+        defaults.len()
+    );
+    let mw = win32::to_wide(&msg);
+    let tw = win32::to_wide(TITLE);
+    let answer = unsafe {
+        win32::MessageBoxW(st.hwnd, mw.as_ptr(), tw.as_ptr(), win32::MB_OKCANCEL | win32::MB_ICONQUESTION)
+    };
+    if answer != win32::IDOK {
+        return;
+    }
+    st.rows = defaults.sorted_entries();
+    reload_list(st);
+}
+
+// Shows the open or save box and gives back the path the user picked, with the number of
+// the file type chosen (1-based).
+fn pick_file(owner: HWND, save: bool, filter: &str, title: &str, name: &str) -> Option<(String, u32)> {
+    let filter_w: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_w = win32::to_wide(title);
+    let def_ext = win32::to_wide("txt");
+    let mut file = vec![0u16; PATH_CHARS];
+    for (i, u) in name.encode_utf16().take(PATH_CHARS - 1).enumerate() {
+        file[i] = u;
+    }
+    let mut ofn = win32::OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<win32::OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        hInstance: std::ptr::null_mut(),
+        lpstrFilter: filter_w.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: PATH_CHARS as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: std::ptr::null(),
+        lpstrTitle: title_w.as_ptr(),
+        Flags: win32::OFN_EXPLORER
+            | win32::OFN_HIDEREADONLY
+            | win32::OFN_NOCHANGEDIR
+            | win32::OFN_PATHMUSTEXIST
+            | if save { win32::OFN_OVERWRITEPROMPT } else { win32::OFN_FILEMUSTEXIST },
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: if save { def_ext.as_ptr() } else { std::ptr::null() },
+        lCustData: 0,
+        lpfnHook: std::ptr::null(),
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+    let ok = unsafe {
+        if save {
+            win32::GetSaveFileNameW(&mut ofn)
+        } else {
+            win32::GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let path = win32::from_wide_slice(&file);
+    if path.is_empty() {
+        None
+    } else {
+        Some((path, ofn.nFilterIndex))
+    }
+}
+
+fn on_import(st: &mut DialogState) {
+    let filter = "File gõ tắt (*.txt; *.reg)\0*.txt;*.reg\0Mọi file (*.*)\0*.*\0";
+    let Some((path, _)) = pick_file(st.hwnd, false, filter, "Nhập gõ tắt từ file", "") else {
+        return;
+    };
+    // The only file this dialog reads: the one just picked in the open box.
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            show_warning(st.hwnd, &format!("Không đọc được file này: lỗi {}.", e.raw_os_error().unwrap_or(0)));
+            return;
+        }
+    };
+    if bytes.len() > MAX_IMPORT_BYTES {
+        show_warning(st.hwnd, "File này lớn quá 4 MB, không phải file gõ tắt.");
+        return;
+    }
+    let im = shortcut_text::import(&bytes);
+    if im.pairs.is_empty() {
+        show_warning(
+            st.hwnd,
+            if im.from_windows {
+                "File .reg này không có gõ tắt nào của vietype (mục HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts)."
+            } else {
+                "File này không có dòng gõ tắt nào đọc được. Mỗi dòng cần có dạng: vn = Việt Nam"
+            },
+        );
+        return;
+    }
+    let m = shortcut_text::merge_rows(&mut st.rows, &im.pairs);
+    reload_list(st);
+    let mut msg = format!(
+        "Đã nhập {} gõ tắt: {} mới, {} cập nhật, {} không đổi.",
+        im.pairs.len(),
+        m.added,
+        m.updated,
+        m.same
+    );
+    if im.skipped > 0 {
+        msg.push_str(&format!(" Bỏ qua {} dòng không đọc được.", im.skipped));
+    }
+    if m.over_limit > 0 {
+        msg.push_str(&format!(
+            " {} gõ tắt không thêm được vì danh sách đã có {} dòng.",
+            m.over_limit,
+            features::MAX_SHORTCUTS
+        ));
+    }
+    msg.push_str("\n\nDanh sách chỉ đổi hẳn khi bạn bấm Lưu.");
+    show_info(st.hwnd, &msg);
+}
+
+fn on_export(st: &mut DialogState) {
+    let map = shortcut_text::rows_to_map(&st.rows);
+    if map.is_empty() {
+        show_warning(st.hwnd, "Danh sách gõ tắt đang trống, không có gì để xuất.");
+        return;
+    }
+    let filter = "File chữ, cho vietype trên Windows và Mac (*.txt)\0*.txt\0\
+        File registry của Windows (*.reg)\0*.reg\0";
+    let Some((mut path, index)) = pick_file(st.hwnd, true, filter, "Xuất gõ tắt ra file", "go-tat") else {
+        return;
+    };
+    let lower = path.to_lowercase();
+    if index == 2 && !lower.ends_with(".reg") && !lower.ends_with(".txt") {
+        path.push_str(".reg");
+    }
+    let reg = path.to_lowercase().ends_with(".reg");
+    let bytes = if reg {
+        shortcut_text::export_reg(&map)
+    } else {
+        shortcut_text::export_text(&map)
+    };
+    // The only file this dialog writes: the one just picked in the save box.
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => show_info(st.hwnd, &format!("Đã xuất {} gõ tắt ra file:\n{}", map.len(), path)),
+        Err(e) => show_warning(st.hwnd, &format!("Không ghi được file này: lỗi {}.", e.raw_os_error().unwrap_or(0))),
     }
 }
 
@@ -386,6 +580,9 @@ extern "system" fn dlg_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     IDC_APPLY_BTN => on_apply(st),
                     IDC_DELETE_BTN => on_delete(st),
                     IDC_SAVE_BTN => on_save(st),
+                    IDC_RESTORE_BTN => on_restore(st),
+                    IDC_IMPORT_BTN => on_import(st),
+                    IDC_EXPORT_BTN => on_export(st),
                     IDC_CANCEL_BTN => {
                         st.done = true;
                         unsafe { win32::DestroyWindow(hwnd) };
@@ -476,13 +673,13 @@ pub fn show(current: &ShortcutMap, pause_typing: &mut dyn FnMut(bool)) -> Option
     };
 
     let win_w = scale(460, dpi);
-    let win_h = scale(400, dpi);
+    let win_h = scale(440, dpi);
     let scr_w = unsafe { win32::GetSystemMetrics(win32::SM_CXSCREEN) };
     let scr_h = unsafe { win32::GetSystemMetrics(win32::SM_CYSCREEN) };
     let x = ((scr_w - win_w) / 2).max(0);
     let y = ((scr_h - win_h) / 2).max(0);
 
-    let title_w = win32::to_wide("Sửa gõ tắt");
+    let title_w = win32::to_wide(TITLE);
     let hwnd = unsafe {
         win32::CreateWindowExW(
             win32::WS_EX_DLGMODALFRAME,
@@ -611,6 +808,15 @@ pub fn show(current: &ShortcutMap, pause_typing: &mut dyn FnMut(bool)) -> Option
     let delete_btn = create_child("BUTTON", "Xóa dòng", 0, win32::WS_TABSTOP | win32::BS_PUSHBUTTON, IDC_DELETE_BTN);
     let save_btn = create_child("BUTTON", "Lưu", 0, win32::WS_TABSTOP | win32::BS_PUSHBUTTON, IDC_SAVE_BTN);
     let cancel_btn = create_child("BUTTON", "Hủy", 0, win32::WS_TABSTOP | win32::BS_PUSHBUTTON, IDC_CANCEL_BTN);
+    let restore_btn = create_child(
+        "BUTTON",
+        "Khôi phục mặc định",
+        0,
+        win32::WS_TABSTOP | win32::BS_PUSHBUTTON,
+        IDC_RESTORE_BTN,
+    );
+    let import_btn = create_child("BUTTON", "Nhập từ file...", 0, win32::WS_TABSTOP | win32::BS_PUSHBUTTON, IDC_IMPORT_BTN);
+    let export_btn = create_child("BUTTON", "Xuất ra file...", 0, win32::WS_TABSTOP | win32::BS_PUSHBUTTON, IDC_EXPORT_BTN);
 
     let rows = current.sorted_entries();
     for (idx, (k, v)) in rows.iter().enumerate() {
@@ -630,6 +836,9 @@ pub fn show(current: &ShortcutMap, pause_typing: &mut dyn FnMut(bool)) -> Option
         delete_btn,
         save_btn,
         cancel_btn,
+        restore_btn,
+        import_btn,
+        export_btn,
         rows,
         pause_typing,
         result: None,
