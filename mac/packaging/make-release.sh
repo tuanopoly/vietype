@@ -20,7 +20,7 @@ case "${1:-}" in
     *) echo "usage: packaging/make-release.sh [--unsigned-test]"; exit 2 ;;
 esac
 
-VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+VERSION=$(awk -F'"' '/^version = / && !s {print $2; s=1}' Cargo.toml)
 DIST=dist
 APP=$DIST/vietype.app
 [ -d "$APP" ] || { echo "No $APP. Run packaging/build-app.sh first."; exit 1; }
@@ -32,7 +32,7 @@ PV=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")
 codesign --verify --deep --strict "$APP" || no_release "the signature does not verify"
 
 if [ $TEST = 0 ]; then
-    AUTH=$(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)
+    AUTH=$(codesign -dvv "$APP" 2>&1 | awk -F= '/^Authority=/ && !s {print $2; s=1}')
     [[ "$AUTH" == "Developer ID Application:"* ]] || no_release "not signed with a Developer ID (signature: ${AUTH:-ad-hoc}); see packaging/notarize.sh"
     xcrun stapler validate -q "$APP" >/dev/null 2>&1 || no_release "no notarization ticket stapled; run packaging/notarize.sh"
     GK=$(spctl -a -vv -t exec "$APP" 2>&1 || true)
@@ -46,14 +46,18 @@ else
     rm -f "$DIST/$NAME"
 fi
 
-ditto -c -k --keepParent "$APP" "$DIST/$NAME"
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+ditto "$APP" "$STAGE/vietype.app"
+[ -f docs/huong-dan-mac.txt ] && cp docs/huong-dan-mac.txt "$STAGE/huong-dan-mac.txt"
+ditto -c -k "$STAGE" "$DIST/$NAME"
 
 # One line per zip, the newest last; a zip made again replaces its line.
 SUMS=$DIST/SHA256SUMS
 LINE=$(cd "$DIST" && shasum -a 256 "$NAME")
-BINLINE="$(shasum -a 256 "$APP/Contents/MacOS/vietype" | cut -d' ' -f1)  ${NAME%.zip}/vietype.app/Contents/MacOS/vietype"
+BINLINE="$(shasum -a 256 "$APP/Contents/MacOS/vietype" | cut -d' ' -f1)  vietype.app/Contents/MacOS/vietype"
 touch "$SUMS"
-grep -vF "  $NAME" "$SUMS" | grep -vF "  ${NAME%.zip}/" > "$SUMS.new" || true
+grep -vF "  $NAME" "$SUMS" | grep -vF "  vietype.app/Contents/MacOS/vietype" | grep -vF "  ${NAME%.zip}/" > "$SUMS.new" || true
 printf '%s\n%s\n' "$LINE" "$BINLINE" >> "$SUMS.new"
 mv "$SUMS.new" "$SUMS"
 (cd "$DIST" && grep -F "  $NAME" SHA256SUMS | shasum -a 256 -c -)

@@ -110,7 +110,7 @@ pub fn write_png(rep: Id, path: &str) -> Result<(), String> {
             return Err(format!("{}: PNG encoding failed", path));
         }
         let ok: Bool = msg2(data, sel("writeToFile:atomically:"), nsstring(path), YES);
-        if ok == YES {
+        if ok != NO {
             Ok(())
         } else {
             Err(format!("{}: write failed", path))
@@ -257,10 +257,10 @@ pub fn clear(view: Id) {
 pub fn set_content_height(win: Id, w: f64, h: f64) {
     unsafe {
         let frame = objc::msg0_rect(win, sel("frame"));
-        let content: NSRect = msg1(win, sel("contentRectForFrameRect:"), frame);
+        let content: NSRect = objc::msg1_rect(win, sel("contentRectForFrameRect:"), frame);
         let top = content.origin.y + content.size.height;
         let new_content = NSRect::new(content.origin.x, top - h, w, h);
-        let new_frame: NSRect = msg1(win, sel("frameRectForContentRect:"), new_content);
+        let new_frame: NSRect = objc::msg1_rect(win, sel("frameRectForContentRect:"), new_content);
         msg2::<(), NSRect, Bool>(win, sel("setFrame:display:"), new_frame, YES);
         let v: Id = msg0(win, sel("contentView"));
         msg1::<(), NSSize>(v, sel("setFrameSize:"), NSSize { width: w, height: h });
@@ -278,7 +278,7 @@ pub fn bring_to_front(win: Id) {
 }
 
 pub fn is_visible(win: Id) -> bool {
-    !win.is_null() && unsafe { msg0::<Bool>(win, sel("isVisible")) } == YES
+    !win.is_null() && unsafe { msg0::<Bool>(win, sel("isVisible")) } != NO
 }
 
 /// "NSAppearanceNameAqua" or "NSAppearanceNameDarkAqua" (previews).
@@ -306,10 +306,19 @@ pub struct Style(pub f64, pub bool, pub Tone);
 /// A wrapping, non-selectable label at (x, y) with width `w`, added to
 /// `parent`. Returns its height.
 pub fn label(parent: Id, text: &str, x: f64, y: f64, w: f64, style: Style) -> f64 {
+    label_opts(parent, text, x, y, w, style, false)
+}
+
+/// Like `label`, but the user can select and copy the text.
+pub fn selectable_label(parent: Id, text: &str, x: f64, y: f64, w: f64, style: Style) -> f64 {
+    label_opts(parent, text, x, y, w, style, true)
+}
+
+fn label_opts(parent: Id, text: &str, x: f64, y: f64, w: f64, style: Style, selectable: bool) -> f64 {
     let Style(size, bold, tone) = style;
     unsafe {
         let tf: Id = msg1(class("NSTextField"), sel("wrappingLabelWithString:"), nsstring(text));
-        msg1::<(), Bool>(tf, sel("setSelectable:"), NO);
+        msg1::<(), Bool>(tf, sel("setSelectable:"), if selectable { YES } else { NO });
         msg1::<(), Id>(tf, sel("setFont:"), system_font(size, bold));
         let c = match tone {
             Tone::Primary => color("labelColor"),
@@ -343,6 +352,11 @@ pub fn button(parent: Id, title: &str, target: Id, default: bool) -> Id {
 
 pub fn button_size(b: Id) -> NSSize {
     unsafe { objc::msg0_rect(b, sel("frame")).size }
+}
+
+/// Binds Escape to a button (Close / Later).
+pub fn set_escape(b: Id) {
+    unsafe { msg1::<(), Id>(b, sel("setKeyEquivalent:"), nsstring("\u{1b}")) }
 }
 
 pub fn set_frame(view: Id, r: NSRect) {
@@ -382,7 +396,7 @@ pub fn open_url(url: &str) -> bool {
             return false;
         }
         let ws: Id = msg0(class("NSWorkspace"), sel("sharedWorkspace"));
-        msg1::<Bool, Id>(ws, sel("openURL:"), u) == YES
+        msg1::<Bool, Id>(ws, sel("openURL:"), u) != NO
     })
 }
 

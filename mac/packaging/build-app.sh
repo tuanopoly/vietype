@@ -23,7 +23,7 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 export CARGO_PROFILE_RELEASE_STRIP=none
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 
-VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+VERSION=$(awk -F'"' '/^version = / && !s {print $2; s=1}' Cargo.toml)
 DIST=$ROOT/dist
 APP=$DIST/vietype.app
 WORK=$DIST/build

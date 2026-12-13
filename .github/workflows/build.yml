@@ -1,5 +1,5 @@
-# Builds vietype.exe on a clean Windows machine and runs the unit tests (roadmap U5).
-# Every release file comes from this workflow.
+# Builds and tests vietype on Windows and macOS.
+# Release zips are built and verified locally (macOS builds are signed and notarized).
 name: build
 
 on:
@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   build:
+    name: Windows
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
@@ -41,3 +42,24 @@ jobs:
             build/vietype.exe
             docs/huong-dan.txt
           if-no-files-found: error
+
+  macos:
+    name: macOS
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust with clippy
+        run: rustup toolchain install stable --profile minimal --component clippy
+
+      - name: Run macOS tests
+        working-directory: mac
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo test --locked
+
+      - name: Run macOS clippy
+        working-directory: mac
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo clippy --locked --all-targets -- -D warnings

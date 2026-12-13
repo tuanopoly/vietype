@@ -189,6 +189,20 @@ pub unsafe fn msg0_rect(obj: Id, s: Sel) -> NSRect {
     }
 }
 
+/// A 1-argument method returning NSRect (32 bytes: returned in memory on x86_64).
+pub unsafe fn msg1_rect<A>(obj: Id, s: Sel, a: A) -> NSRect {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "C" fn(Id, Sel, A) -> NSRect =
+            std::mem::transmute(objc_msgSend_stret as unsafe extern "C" fn());
+        f(obj, s, a)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        msg1::<NSRect, A>(obj, s, a)
+    }
+}
+
 /// [[cls alloc] init]: owned (+1).
 pub unsafe fn new_object(cls: &'static str) -> Id {
     let c = class(cls);

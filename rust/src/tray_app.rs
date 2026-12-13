@@ -20,7 +20,7 @@ use crate::update_check;
 use crate::usage::Usage;
 use crate::win32::{self, HANDLE, HICON, HINSTANCE, HWINEVENTHOOK, HWND, LPARAM, LRESULT, WPARAM};
 
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SETTINGS_KEY: &str = r"Software\vietype";
 const APPS_KEY: &str = r"Software\vietype\Apps";
@@ -1168,16 +1168,9 @@ impl TrayApp {
 
     fn update_answer(&mut self, code: i32) {
         self.update_asked = true;
-        self.update_result = if update_check::is_version(code) {
-            code
-        } else {
-            update_check::NO_ANSWER
-        };
-        let tell = update_check::tell(
-            self.update_result,
-            update_check::parse_version(VERSION),
-            self.update_told,
-        );
+        let current = update_check::parse_version(VERSION);
+        self.update_result = update_check::merge_result(self.update_result, code, current);
+        let tell = update_check::tell(self.update_result, current, self.update_told);
         if tell {
             self.update_told = self.update_result;
         }
@@ -1403,7 +1396,9 @@ impl TrayApp {
         self.update_last = k.get_qword("UpdateLast").unwrap_or(0);
         if let Some(res) = k.get_dword("UpdateResult") {
             self.update_asked = true;
-            self.update_result = if update_check::is_version(res) {
+            self.update_result = if update_check::is_version(res)
+                || res == update_check::NO_PLATFORM_BUILD
+            {
                 res
             } else {
                 update_check::NO_ANSWER

@@ -85,7 +85,10 @@ const LC_UUID: u32 = 0x1b;
 extern "C" {
     fn backtrace(buf: *mut *mut c_void, size: i32) -> i32;
     fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
+    fn _dyld_image_count() -> u32;
     fn _dyld_get_image_header(index: u32) -> *const c_void;
+    fn _dyld_get_image_name(index: u32) -> *const c_char;
+    fn pause() -> i32;
     fn sysctlbyname(name: *const c_char, old: *mut c_void, oldlen: *mut usize, new: *mut c_void, newlen: usize) -> i32;
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
     fn raise(sig: i32) -> i32;
@@ -277,6 +280,12 @@ pub fn should_tell(report_mtime: i64, told: i64, started: i64) -> bool {
 
 // ---------------------------------------------------------------- prepared at install
 
+struct ImageEntry {
+    base: usize,
+    end: usize,
+    name: &'static str,
+}
+
 struct Prepared {
     header: Header,
     dir: CString,
@@ -284,8 +293,25 @@ struct Prepared {
     /// The main image's start and the size of its __TEXT segment.
     image_base: usize,
     image_size: usize,
+    /// Snapshot of loaded images taken at install() so on_signal never calls dladdr().
+    images: Vec<ImageEntry>,
     start_s: i64,
 }
+
+/// Static scratch storage for on_signal, guarded by IN_SIGNAL (avoids ~8.5 KB
+/// on the signal stack and avoids heap allocation in the signal handler).
+struct SignalScratch(std::cell::UnsafeCell<SignalScratchInner>);
+unsafe impl Sync for SignalScratch {}
+struct SignalScratchInner {
+    raw: [*mut c_void; 64],
+    frames: [Frame<'static>; 64],
+    buf: Buf,
+}
+static SIGNAL_SCRATCH: SignalScratch = SignalScratch(std::cell::UnsafeCell::new(SignalScratchInner {
+    raw: [std::ptr::null_mut(); 64],
+    frames: [Frame { image: "?", offset: 0 }; 64],
+    buf: Buf { data: [0u8; MAX_CHARS + 16], len: 0, cut: false },
+}));
 
 static PREPARED: OnceLock<Prepared> = OnceLock::new();
 static REPORTS: AtomicUsize = AtomicUsize::new(0);
@@ -374,17 +400,74 @@ fn now_s() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// __TEXT size of a Mach-O 64-bit image header.
+unsafe fn image_text_size(h: *const u8) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    let magic = *(h as *const u32);
+    if magic != 0xfeed_facf {
+        return 0;
+    }
+    let ncmds = *(h.add(16) as *const u32);
+    let mut p = h.add(32);
+    for _ in 0..ncmds.min(512) {
+        let cmd = *(p as *const u32);
+        let cmdsize = *(p.add(4) as *const u32) as usize;
+        if cmd == LC_SEGMENT_64 {
+            let name = std::slice::from_raw_parts(p.add(8), 16);
+            if name.starts_with(b"__TEXT\0") {
+                return *(p.add(32) as *const u64) as usize;
+            }
+        }
+        if cmdsize < 8 {
+            break;
+        }
+        p = p.add(cmdsize);
+    }
+    0
+}
+
+fn snapshot_images(main_base: usize, main_size: usize) -> Vec<ImageEntry> {
+    let mut out = Vec::new();
+    if main_base != 0 && main_size != 0 {
+        out.push(ImageEntry { base: main_base, end: main_base.saturating_add(main_size), name: "vietype" });
+    }
+    unsafe {
+        let n = _dyld_image_count().min(1024);
+        for i in 1..n {
+            let h = _dyld_get_image_header(i) as *const u8;
+            let raw_name = _dyld_get_image_name(i);
+            if h.is_null() || raw_name.is_null() {
+                continue;
+            }
+            let sz = image_text_size(h);
+            if sz == 0 {
+                continue;
+            }
+            // dyld keeps image paths for the life of the process.
+            let full = CStr::from_ptr(raw_name).to_str().unwrap_or("?");
+            let name = full.rsplit('/').next().unwrap_or("?");
+            let base = h as usize;
+            out.push(ImageEntry { base, end: base.saturating_add(sz), name });
+        }
+    }
+    out
+}
+
 fn prepare() -> Option<Prepared> {
     let dir = folder()?;
     let path = dir.join(FILE_NAME);
     let (base, size, uuid) = main_image();
     let image = format!("vietype uuid {}, text 0x{:x} bytes", uuid, size);
+    let images = snapshot_images(base, size);
     Some(Prepared {
         header: Header { version: clean(Some(app::VERSION)), macos: macos_line(), image },
         dir: CString::new(dir.to_str()?).ok()?,
         path: CString::new(path.to_str()?).ok()?,
         image_base: base,
         image_size: size,
+        images,
         start_s: now_s(),
     })
 }
@@ -465,33 +548,50 @@ fn on_panic(info: &std::panic::PanicHookInfo) {
     LAST_PANIC_S.store(now, Ordering::SeqCst);
 }
 
+/// Lock-free image lookup for on_signal (uses the snapshot from install(),
+/// never calls dladdr()).
+fn frame_for_signal(p: &Prepared, addr: usize) -> Frame<'static> {
+    if addr == 0 {
+        return Frame { image: "?", offset: 0 };
+    }
+    for img in &p.images {
+        if addr >= img.base && addr < img.end {
+            return Frame { image: img.name, offset: addr - img.base };
+        }
+    }
+    Frame { image: "?", offset: addr }
+}
+
 extern "C" fn on_signal(sig: i32, _info: *mut c_void, _ctx: *mut c_void) {
     unsafe {
         // Whatever happens below, the process ends within a few seconds.
         alarm(3);
-        if !IN_SIGNAL.swap(true, Ordering::SeqCst) {
-            if let Some(p) = PREPARED.get() {
-                let now = time(std::ptr::null_mut());
-                let last_panic = LAST_PANIC_S.load(Ordering::SeqCst);
-                if last_panic > 0 && now - last_panic <= 10 {
-                    // A panic that could not unwind: keep its report, add the end.
-                    let mut b = Buf::new();
-                    let _ = writeln!(b, "then: signal {} ({}), ends the app", signal_name(sig), sig);
-                    write_file(p, b.bytes(), true);
-                } else if REPORTS.fetch_add(1, Ordering::SeqCst) < MAX_REPORTS {
-                    let mut raw = [std::ptr::null_mut(); 64];
-                    let n = raw_frames(&mut raw);
-                    let mut frames = [Frame { image: "?", offset: 0 }; 64];
-                    for i in 0..n {
-                        frames[i] = frame_for(raw[i] as usize);
-                    }
-                    let thread = if pthread_main_np() == 1 { "main" } else { "other" };
-                    let mut b = Buf::new();
-                    // Skip this handler; _sigtramp and the faulting frame follow.
-                    let from = 1.min(n);
-                    write_report(&mut b, &p.header, What::Signal(sig), thread, now, now - p.start_s, &frames[from..n]);
-                    write_file(p, b.bytes(), false);
+        if IN_SIGNAL.swap(true, Ordering::SeqCst) {
+            // Another thread is already writing crash.txt: wait so we do not
+            // kill the process mid-write and truncate its report.
+            pause();
+            return;
+        }
+        if let Some(p) = PREPARED.get() {
+            let s = &mut *SIGNAL_SCRATCH.0.get();
+            s.buf.len = 0;
+            s.buf.cut = false;
+            let now = time(std::ptr::null_mut());
+            let last_panic = LAST_PANIC_S.load(Ordering::SeqCst);
+            if sig == SIGABRT && last_panic > 0 && now - last_panic <= 10 {
+                // A panic that could not unwind: keep its report, add the end.
+                let _ = writeln!(s.buf, "then: signal {} ({}), ends the app", signal_name(sig), sig);
+                write_file(p, s.buf.bytes(), true);
+            } else if REPORTS.fetch_add(1, Ordering::SeqCst) < MAX_REPORTS {
+                let n = raw_frames(&mut s.raw);
+                for i in 0..n {
+                    s.frames[i] = frame_for_signal(p, s.raw[i] as usize);
                 }
+                let thread = if pthread_main_np() == 1 { "main" } else { "other" };
+                // Skip this handler; _sigtramp and the faulting frame follow.
+                let from = 1.min(n);
+                write_report(&mut s.buf, &p.header, What::Signal(sig), thread, now, now - p.start_s, &s.frames[from..n]);
+                write_file(p, s.buf.bytes(), false);
             }
         }
         let dfl = SigAction { handler: SIG_DFL, mask: 0, flags: 0 };

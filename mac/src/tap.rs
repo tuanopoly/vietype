@@ -552,17 +552,19 @@ unsafe fn watch(st: &mut TapState) {
 }
 
 extern "C" fn on_warm(timer: CFRunLoopTimerRef, info: *mut c_void) {
-    let st = unsafe { &mut *(info as *mut TapState) };
-    // The first AX call into an app costs ~40 ms: pay it here, not on a key.
-    // AX calls fail until the run loop has spun, so this retries until the
-    // system-wide element names the focused app.
-    let front = st.ax.warm_up();
-    if front.is_some() || !st.ax.enabled && !st.ax.web_edits || st.started.elapsed().as_secs() > 10 {
-        if st.verbose {
-            eprintln!("AX warm-up: focused app {:?} after {} ms", front, st.started.elapsed().as_millis());
+    let _ = std::panic::catch_unwind(|| {
+        let st = unsafe { &mut *(info as *mut TapState) };
+        // The first AX call into an app costs ~40 ms: pay it here, not on a key.
+        // AX calls fail until the run loop has spun, so this retries until the
+        // system-wide element names the focused app.
+        let front = st.ax.warm_up();
+        if front.is_some() || !st.ax.enabled && !st.ax.web_edits || st.started.elapsed().as_secs() > 10 {
+            if st.verbose {
+                eprintln!("AX warm-up: focused app {:?} after {} ms", front, st.started.elapsed().as_millis());
+            }
+            unsafe { CFRunLoopTimerInvalidate(timer) };
         }
-        unsafe { CFRunLoopTimerInvalidate(timer) };
-    }
+    });
 }
 
 /// Creates the session tap on the current (main) run loop and enables it;
@@ -614,6 +616,7 @@ pub fn start(hook: Hook, verbose: bool, ax: Ax, on_toggle: fn(bool)) -> Result<(
             &ctx as *const TimerContext as *mut c_void,
         );
         CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
+        CFRelease(timer as CFTypeRef);
         // AX calls from this process fail until the run loop has spun (and
         // the first call into an app is slow), so warm up from a timer.
         let warm = CFRunLoopTimerCreate(
@@ -626,6 +629,7 @@ pub fn start(hook: Hook, verbose: bool, ax: Ax, on_toggle: fn(bool)) -> Result<(
             &ctx as *const TimerContext as *mut c_void,
         );
         CFRunLoopAddTimer(rl, warm, kCFRunLoopCommonModes);
+        CFRelease(warm as CFTypeRef);
         TAP.with(|t| t.set(state));
         eprintln!("vietype: tap running");
     }

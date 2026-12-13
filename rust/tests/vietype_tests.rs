@@ -532,6 +532,92 @@ fn update_check_all_cases() {
         }
     }
     assert_eq!(hits, 0);
+
+    // Cross-platform release asset matching and NO_PLATFORM_BUILD
+    let v081 = update_check::encode(0, 8, 1);
+    let v080 = update_check::encode(0, 8, 0);
+    let win_and_mac = br#"{
+        "tag_name": "v0.8.1",
+        "name": "vietype v0.8.1",
+        "author": {"login": "owner", "name": "vietype-v0.8.1.zip"},
+        "assets": [
+            {"id": 1, "name": "vietype-mac-v0.8.1.zip", "uploader": {"name": "vietype-v0.8.1.zip"}},
+            {"id": 2, "name": "vietype-v0.8.1.zip"}
+        ],
+        "body": "release notes"
+    }"#;
+    assert!(update_check::has_asset(win_and_mac, "vietype-v0.8.1.zip"));
+    assert!(update_check::has_asset(win_and_mac, "vietype-mac-v0.8.1.zip"));
+    assert!(!update_check::has_asset(win_and_mac, "vietype-v0.8.0.zip"));
+    assert_eq!(update_check::parse_release(win_and_mac, "vietype-v"), v081);
+
+    // Mac-only release returns NO_PLATFORM_BUILD for Windows
+    let mac_only = br#"{
+        "tag_name": "v0.8.1",
+        "name": "vietype-v0.8.1.zip",
+        "assets": [
+            {"id": 1, "name": "vietype-mac-v0.8.1.zip", "uploader": {"name": "vietype-v0.8.1.zip"}}
+        ],
+        "body": "Windows zip is not in this release: vietype-v0.8.1.zip"
+    }"#;
+    assert!(!update_check::has_asset(mac_only, "vietype-v0.8.1.zip"));
+    assert_eq!(
+        update_check::parse_release(mac_only, "vietype-v"),
+        update_check::NO_PLATFORM_BUILD
+    );
+
+    // Escaped "assets" inside "name" or "body" or nested objects cannot spoof has_asset
+    let spoofed_in_name = br#"{
+        "tag_name": "v0.8.1",
+        "name": "release mentioning \"assets\": [{\"name\": \"vietype-v0.8.1.zip\"}]",
+        "author": {"assets": [{"name": "vietype-v0.8.1.zip"}]},
+        "body": "notes with \\\"assets\\\":[{\"name\":\"vietype-v0.8.1.zip\"}] and trailing \\",
+        "assets": [{"name": "vietype-mac-v0.8.1.zip"}]
+    }"#;
+    assert!(!update_check::has_asset(spoofed_in_name, "vietype-v0.8.1.zip"));
+    assert!(update_check::has_asset(spoofed_in_name, "vietype-mac-v0.8.1.zip"));
+    assert_eq!(
+        update_check::parse_release(spoofed_in_name, "vietype-v"),
+        update_check::NO_PLATFORM_BUILD
+    );
+
+    // Escaped quotes inside string before real assets still find real asset
+    let escaped_before_real = br#"{
+        "tag_name": "v0.8.1",
+        "name": "quote \"assets\" \\",
+        "assets": [{"name": "vietype-v0.8.1.zip"}]
+    }"#;
+    assert!(update_check::has_asset(escaped_before_real, "vietype-v0.8.1.zip"));
+    assert_eq!(update_check::parse_release(escaped_before_real, "vietype-v"), v081);
+
+    // Truncated / non-object / missing tag / null assets
+    assert!(!update_check::has_asset(br#"{"assets":[{"name":"vietype-v0.8.1"#, "vietype-v0.8.1.zip"));
+    assert!(!update_check::has_asset(br#"{"assets":null,"other":[{"name":"vietype-v0.8.1.zip"}]}"#, "vietype-v0.8.1.zip"));
+    assert_eq!(update_check::parse_release(br#"{"message":"rate limit"}"#, "vietype-v"), update_check::NO_ANSWER);
+
+    // status() handles NO_PLATFORM_BUILD and does not treat it as newer
+    assert!(!update_check::newer(update_check::NO_PLATFORM_BUILD, v080));
+    assert!(!update_check::tell(update_check::NO_PLATFORM_BUILD, v080, 0));
+    let st = update_check::status(true, true, update_check::NO_PLATFORM_BUILD, v080, "2026-12-13 12:00");
+    assert!(st.contains("chưa có bản cho Windows") && st.contains("0.8.0"));
+
+    // merge_result preserves NO_PLATFORM_BUILD and preserves last known valid update on NO_ANSWER
+    assert_eq!(
+        update_check::merge_result(update_check::NO_ANSWER, update_check::NO_PLATFORM_BUILD, v080),
+        update_check::NO_PLATFORM_BUILD
+    );
+    assert_eq!(
+        update_check::merge_result(v081, update_check::NO_ANSWER, v080),
+        v081
+    );
+    assert_eq!(
+        update_check::merge_result(v080, update_check::NO_ANSWER, v080),
+        update_check::NO_ANSWER
+    );
+    assert_eq!(
+        update_check::merge_result(v081, update_check::NO_PLATFORM_BUILD, v080),
+        update_check::NO_PLATFORM_BUILD
+    );
 }
 
 #[test]
@@ -886,4 +972,17 @@ fn features_helpers_and_app_tracker() {
     assert_eq!(tr.on_app_activated("code.exe"), Some(false));
     assert_eq!(tr.record_toggle(true).as_deref(), Some("code.exe"));
     assert_eq!(tr.on_app_activated("CODE.EXE"), Some(true));
+
+    // clean_expansion UTF-16 boundary: 199 ASCII + non-BMP emoji (2 UTF-16 units) must stay <= 200
+    let mut at_199 = "a".repeat(199);
+    at_199.push('\u{1F600}');
+    let cleaned_199 = features::clean_expansion(&at_199);
+    assert_eq!(cleaned_199.encode_utf16().count(), 199);
+    assert!(cleaned_199.encode_utf16().count() <= features::MAX_EXPANSION);
+
+    let mut at_198 = "a".repeat(198);
+    at_198.push('\u{1F600}');
+    let cleaned_198 = features::clean_expansion(&at_198);
+    assert_eq!(cleaned_198.encode_utf16().count(), 200);
+    assert!(cleaned_198.ends_with('\u{1F600}'));
 }

@@ -19,7 +19,7 @@ APP=${1:-dist/vietype.app}
 ID=${VIETYPE_SIGN_IDENTITY:-}
 if [ -z "$ID" ]; then
     ID=$(security find-identity -v -p codesigning 2>/dev/null \
-        | sed -n 's/^ *[0-9]*) [0-9A-F]* "\(Developer ID Application: .*\)"$/\1/p' | head -1)
+        | awk -F'"' '/Developer ID Application: / && !s {print $2; s=1}')
 fi
 
 if [ -n "$ID" ]; then

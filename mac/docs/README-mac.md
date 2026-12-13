@@ -137,18 +137,18 @@ name ends in `.reg`, which Windows can import with a double-click.
 ## Known limits
 
 - In Safari and Chrome, Cmd+Z steps back through vietype's edits one at a time: after `tiếng`, it
-  shows `tiêng`, then `tie`. An event tap cannot group them into one undo step. TextEdit and Notes
-  undo as usual.
+  shows `tiêng`, then `tie`. An event tap cannot group them into one undo step. TextEdit undoes as
+  usual.
 - In a Chrome search field (`<input type=search>`), Cmd+Z can show a narrow filler space.
 - If a Safari page falls 50 ms or more behind your typing, vietype leaves that word as typed rather
   than risk a wrong edit. It did not happen in testing.
 - Detection gets about 99% of words right in tests, and words that are both English and
   Vietnamese (`hair`, `list`, `now`) can come out wrong mid-sentence. Tap Shift twice.
 - Keys sent by other apps (on-screen keyboard, auto-type) go through Telex like your own.
-- Tested in TextEdit, Notes, Terminal, Safari (textarea, text input, contenteditable, address bar)
-  and Chrome (textarea, text input, address bar). Not tested in Mail, Messages, Zalo, Messenger,
-  Telegram, Slack, Discord, Word or Firefox. Mail and other apps built on WebKit may have the edit
-  race that Safari had before its fix.
+- Tested in TextEdit, Terminal, Safari (textarea, text input, address bar) and Chrome (textarea,
+  text input, address bar). Not tested in Notes, Mail, Messages, Zalo, Messenger, Telegram, Slack,
+  Discord, Word or Firefox. Mail and other apps built on WebKit may have the edit race that Safari
+  had before its fix.
 
 ## Reporting a problem
 

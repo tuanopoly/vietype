@@ -206,9 +206,14 @@ const LOCK_NB: i32 = 4;
 /// Holds an exclusive lock for the life of the process: two taps at once
 /// would both rewrite every word.
 fn single_instance() -> bool {
+    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::io::AsRawFd;
-    // A fixed path: TMPDIR differs between a shell and a login item.
-    let path = format!("/tmp/vietype-{}.lock", unsafe { getuid() });
+    let path = if let Some(dir) = crate::crash::folder() {
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+        dir.join("vietype.lock")
+    } else {
+        std::path::PathBuf::from(format!("/tmp/vietype-{}.lock", unsafe { getuid() }))
+    };
     let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
         return true; // no lock file: do not block start-up
     };
@@ -288,10 +293,26 @@ fn try_start_tap() {
     });
 }
 
-/// Every second: tap health and secure input.
+/// Every second: tap health, runtime Accessibility revocation, and secure input.
 fn tick() {
     if !tap::is_running() {
         return;
+    }
+    let trusted = !tap_denied() && crate::ffi::ax_trusted_no_prompt();
+    let was_no_perm = state::with(|s| s.flags.no_permission);
+    if !trusted {
+        if !was_no_perm {
+            eprintln!("vietype: Accessibility permission revoked while running");
+        }
+        state::update(|s| {
+            s.flags.no_permission = true;
+            s.flags.tap_running = false;
+        });
+        return;
+    }
+    if was_no_perm {
+        let ok = tap::recreate();
+        eprintln!("vietype: Accessibility permission restored: {}", if ok { "tap re-created" } else { "re-creation failed" });
     }
     let secure = secure_input();
     let stuck = SECURE_SINCE.with(|c| {
@@ -310,6 +331,7 @@ fn tick() {
     });
     let running = tap::is_enabled();
     state::update(|s| {
+        s.flags.no_permission = false;
         s.flags.secure_input = secure;
         s.flags.secure_input_stuck = stuck;
         s.flags.tap_running = running;
@@ -405,7 +427,9 @@ pub fn run(o: Options) -> i32 {
         state::update(|s| s.app_activated(&id));
     }));
     if !o.dev {
-        onboarding::show_if_needed();
+        objc::autoreleasepool(|| {
+            onboarding::show_if_needed();
+        });
         if state::with(|s| s.update_check) {
             update::check_in_background();
         }

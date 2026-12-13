@@ -155,9 +155,12 @@ pub fn lines(text: &str) -> Vec<&str> {
     out
 }
 
-/// Where the key ends on a line: the first `=`, else the first tab.
+/// Where the key ends on a line: the earlier of `=` or tab.
 fn separator_at(line: &str) -> Option<usize> {
-    line.find('=').or_else(|| line.find('\t'))
+    match (line.find('='), line.find('\t')) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// One line of the text.
@@ -169,7 +172,7 @@ enum Line {
 }
 
 fn read_line(n: usize, raw: &str) -> Line {
-    let line = raw.trim();
+    let line = raw.trim_start_matches('\u{FEFF}').trim();
     if line.is_empty() {
         return Line::Blank;
     }
@@ -680,7 +683,7 @@ pub fn open() {
             msg0::<()>(u.window, sel("center"));
         }
         let app = nsapp();
-        if msg1::<Bool, Sel>(app, sel("respondsToSelector:"), sel("activate")) == YES {
+        if msg1::<Bool, Sel>(app, sel("respondsToSelector:"), sel("activate")) != NO {
             msg0::<()>(app, sel("activate"));
         }
         msg1::<(), Bool>(app, sel("activateIgnoringOtherApps:"), YES);
@@ -756,7 +759,7 @@ unsafe fn replace_all(u: Ui, text: &str) {
     let len: NSUInteger = msg0(msg0::<Id>(u.text, sel("string")), sel("length"));
     let r = NSRange { location: 0, length: len };
     let ns = nsstring(text);
-    if msg2::<Bool, NSRange, Id>(u.text, sel("shouldChangeTextInRange:replacementString:"), r, ns) == YES {
+    if msg2::<Bool, NSRange, Id>(u.text, sel("shouldChangeTextInRange:replacementString:"), r, ns) != NO {
         let storage: Id = msg0(u.text, sel("textStorage"));
         msg2::<(), NSRange, Id>(storage, sel("replaceCharactersInRange:withString:"), r, ns);
         msg1::<(), Id>(u.text, sel("setFont:"), editor_font());
@@ -802,7 +805,7 @@ unsafe fn confirm_discard() -> bool {
     );
     let _keep: Id = msg1(a, sel("addButtonWithTitle:"), nsstring("Tiếp tục sửa"));
     let drop: Id = msg1(a, sel("addButtonWithTitle:"), nsstring("Bỏ thay đổi"));
-    if msg1::<Bool, Sel>(drop, sel("respondsToSelector:"), sel("setHasDestructiveAction:")) == YES {
+    if msg1::<Bool, Sel>(drop, sel("respondsToSelector:"), sel("setHasDestructiveAction:")) != NO {
         msg1::<(), Bool>(drop, sel("setHasDestructiveAction:"), YES);
     }
     let r: isize = msg0(a, sel("runModal"));
@@ -856,10 +859,16 @@ fn import_file() {
             return;
         }
         let Some(path) = path_of_panel(p) else { return };
-        let bytes = match std::fs::metadata(&path) {
-            Ok(m) if m.len() > MAX_IMPORT_BYTES => Err("file quá lớn / file too large".to_string()),
-            _ => std::fs::read(&path).map_err(|e| e.to_string()),
-        };
+        let bytes = (|| -> Result<Vec<u8>, String> {
+            use std::io::Read;
+            let f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            f.take(MAX_IMPORT_BYTES + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            if buf.len() as u64 > MAX_IMPORT_BYTES {
+                return Err("file quá lớn / file too large".to_string());
+            }
+            Ok(buf)
+        })();
         let bytes = match bytes {
             Ok(b) => b,
             Err(e) => {
@@ -956,7 +965,7 @@ fn refresh_pause() {
     let Some(u) = ui() else { return };
     let want = unsafe {
         let key: Bool = msg0(u.window, sel("isKeyWindow"));
-        key == YES && pause_allowed() && caret_in_key_part(u.text)
+        key != NO && pause_allowed() && caret_in_key_part(u.text)
     };
     set_paused(want);
 }
@@ -1095,7 +1104,7 @@ extern "C" fn w_perform_key_equivalent(this: Id, cmd: Sel, ev: Id) -> Bool {
         };
         msg3::<Bool, Sel, Id, Id>(nsapp(), sel("sendAction:to:from:"), action, NIL, this)
     });
-    if handled == YES {
+    if handled != NO {
         return YES;
     }
     unsafe {
@@ -1153,7 +1162,7 @@ unsafe fn set_mask(v: Id, m: NSUInteger) {
 }
 
 unsafe fn off(v: Id, name: &'static str) {
-    if msg1::<Bool, Sel>(v, sel("respondsToSelector:"), sel(name)) == YES {
+    if msg1::<Bool, Sel>(v, sel("respondsToSelector:"), sel(name)) != NO {
         msg1::<(), Bool>(v, sel(name), NO);
     }
 }
@@ -1188,14 +1197,14 @@ unsafe fn build() -> Option<Ui> {
     }
     msg1::<(), Bool>(w, sel("setReleasedWhenClosed:"), NO);
     msg1::<(), Id>(w, sel("setTitle:"), nsstring(TITLE));
-    msg1::<(), NSSize>(w, sel("setContentMinSize:"), NSSize { width: 480.0, height: 320.0 });
+    msg1::<(), NSSize>(w, sel("setContentMinSize:"), NSSize { width: 600.0, height: 340.0 });
     msg1::<(), NSUInteger>(w, sel("setCollectionBehavior:"), NSWindowCollectionBehaviorMoveToActiveSpace);
     msg1::<(), Id>(w, sel("setDelegate:"), delegate);
     let content: Id = msg0(w, sel("contentView"));
 
     // Hint, top.
     let hint: Id = msg1(class("NSTextField"), sel("wrappingLabelWithString:"), nsstring(HINT));
-    set_frame(hint, NSRect::new(PAD, H - PAD - 50.0, W - 2.0 * PAD, 50.0));
+    set_frame(hint, NSRect::new(PAD, H - PAD - 64.0, W - 2.0 * PAD, 64.0));
     set_mask(hint, NSViewWidthSizable | NSViewMinYMargin);
     msg1::<(), Id>(content, sel("addSubview:"), hint);
 
@@ -1231,7 +1240,7 @@ unsafe fn build() -> Option<Ui> {
 
     // Status line (count or error), above the buttons.
     let status: Id = msg1(class("NSTextField"), sel("wrappingLabelWithString:"), nsstring(""));
-    set_frame(status, NSRect::new(PAD, 52.0, W - 2.0 * PAD, 34.0));
+    set_frame(status, NSRect::new(PAD, 48.0, W - 2.0 * PAD, 48.0));
     set_mask(status, NSViewWidthSizable | NSViewMaxYMargin);
     let small: Id = msg1(class("NSFont"), sel("systemFontOfSize:"), 11.0f64);
     msg1::<(), Id>(status, sel("setFont:"), small);
@@ -1240,8 +1249,8 @@ unsafe fn build() -> Option<Ui> {
 
     // The text, filling the middle.
     let scroll: Id = msg0(class("NSTextView"), sel("scrollableTextView"));
-    let top = H - PAD - 50.0 - 8.0;
-    set_frame(scroll, NSRect::new(PAD, 92.0, W - 2.0 * PAD, top - 92.0));
+    let top = H - PAD - 64.0 - 8.0;
+    set_frame(scroll, NSRect::new(PAD, 100.0, W - 2.0 * PAD, top - 100.0));
     set_mask(scroll, NSViewWidthSizable | NSViewHeightSizable);
     msg1::<(), NSUInteger>(scroll, sel("setBorderType:"), NSBezelBorder);
     msg1::<(), Bool>(scroll, sel("setHasHorizontalScroller:"), NO);
@@ -1269,12 +1278,12 @@ unsafe fn build() -> Option<Ui> {
     }
     // NSTextInputTraitTypeNo = 1 (macOS 14+ inline predictions, 15+ math).
     for name in ["setInlinePredictionType:", "setMathExpressionCompletionType:"] {
-        if msg1::<Bool, Sel>(tv, sel("respondsToSelector:"), sel(name)) == YES {
+        if msg1::<Bool, Sel>(tv, sel("respondsToSelector:"), sel(name)) != NO {
             msg1::<(), isize>(tv, sel(name), 1);
         }
     }
     // NSWritingToolsBehaviorNone = -1 (macOS 15+).
-    if msg1::<Bool, Sel>(tv, sel("respondsToSelector:"), sel("setWritingToolsBehavior:")) == YES {
+    if msg1::<Bool, Sel>(tv, sel("respondsToSelector:"), sel("setWritingToolsBehavior:")) != NO {
         msg1::<(), isize>(tv, sel("setWritingToolsBehavior:"), -1);
     }
     msg1::<(), Id>(tv, sel("setDelegate:"), delegate);
@@ -1303,7 +1312,7 @@ unsafe fn write_png(view: Id, path: &str) -> Result<(), String> {
         return Err("no PNG data".into());
     }
     let ok: Bool = msg2(data, sel("writeToFile:atomically:"), nsstring(path), YES);
-    if ok == YES {
+    if ok != NO {
         Ok(())
     } else {
         Err(format!("could not write {}", path))
@@ -1343,7 +1352,7 @@ pub fn render_png(path: &str) -> Result<(), String> {
             None => format!("{}-error.png", path),
         };
         write_png(frame, &err_path)?;
-        msg0::<()>(u.window, sel("orderOut:"));
+        msg1::<(), Id>(u.window, sel("orderOut:"), NIL);
         Ok(())
     })
 }
@@ -1594,5 +1603,12 @@ mod tests {
             assert!(!m.contains('\u{2014}') && !m.contains("!"), "{}", m);
             assert!(!m.chars().any(|c| c as u32 >= 0x1F300), "{}", m);
         }
+    }
+
+    #[test]
+    fn parse_handles_tab_with_equals_and_pasted_bom() {
+        let m = parse("\u{FEFF}vt = vietype\neq\ta = b\n").unwrap();
+        assert_eq!(m.get("vt"), Some("vietype"));
+        assert_eq!(m.get("eq"), Some("a = b"));
     }
 }

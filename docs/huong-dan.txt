@@ -1,4 +1,4 @@
-﻿vietype 0.7.0: gõ tiếng Việt bằng Telex hoặc VNI
+﻿vietype 0.8.1: gõ tiếng Việt bằng Telex hoặc VNI
 
 CÀI ĐẶT
 1. Chỉ tải vietype từ trang chính thức: github.com/tuanopoly/vietype/releases. Nếu một

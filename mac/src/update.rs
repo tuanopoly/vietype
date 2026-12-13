@@ -39,7 +39,7 @@
 use std::cell::Cell;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vietype::update_check as core;
@@ -77,6 +77,15 @@ pub fn ticks(unix_s: i64) -> i64 {
         return 0;
     }
     (unix_s + 62_135_596_800).saturating_mul(10_000_000)
+}
+
+/// The release page for a specific version, e.g. `.../releases/tag/v0.8.1`.
+pub fn release_url(version: &str) -> String {
+    if version.is_empty() {
+        RELEASE_PAGE.to_string()
+    } else {
+        format!("https://github.com/tuanopoly/vietype/releases/tag/v{}", version)
+    }
 }
 
 /// The Mac release asset for a version code: `vietype-mac-v0.8.1.zip`.
@@ -186,6 +195,7 @@ pub fn curl_args() -> Vec<String> {
         "--fail".into(),
         "--proto".into(),
         "=https".into(),
+        "--tlsv1.2".into(),
         "--max-redirs".into(),
         "0".into(),
         "--connect-timeout".into(),
@@ -345,7 +355,15 @@ fn on_answer(code: i32) {
         return; // turned off while asking: forget the answer
     }
     let mut s = load();
-    s.result = Some(if core::is_version(code) || code == NO_MAC_BUILD { code } else { core::NO_ANSWER });
+    let next = if core::is_version(code) || code == NO_MAC_BUILD {
+        code
+    } else if s.result.is_some_and(|prev| core::newer(prev, current())) {
+        // Transient offline/network error: keep a previously discovered update.
+        s.result.unwrap_or(core::NO_ANSWER)
+    } else {
+        core::NO_ANSWER
+    };
+    s.result = Some(next);
     let cur = current();
     let tell = core::tell(s.result.unwrap_or(0), cur, s.told);
     if tell {
@@ -368,7 +386,7 @@ fn announce(version: &str) {
     );
     // "Để sau" first: Return or a stray key does not open the browser.
     if notice::alert(Style::Info, &title, &text, &[LATER, OPEN]) == 1 {
-        open_release_page();
+        notice::open_url(&release_url(version));
     }
 }
 
@@ -380,7 +398,8 @@ pub fn available() -> Option<String> {
 
 /// The menu item: opens the release page in the browser.
 pub fn open_release_page() {
-    notice::open_url(RELEASE_PAGE);
+    let url = available().map(|v| release_url(&v)).unwrap_or_else(|| RELEASE_PAGE.to_string());
+    notice::open_url(&url);
 }
 
 /// One line for the About window, from the saved state.
@@ -394,7 +413,7 @@ pub fn status_text() -> String {
 /// is none). Main thread, never inside state::with.
 fn publish_to_menu() {
     match available() {
-        Some(v) => menu::set_update_available(&v, RELEASE_PAGE),
+        Some(v) => menu::set_update_available(&v, &release_url(&v)),
         None => menu::clear_update_available(),
     }
 }
@@ -427,13 +446,15 @@ pub fn fetch() -> i32 {
         return core::NO_ANSWER;
     };
     let child = Arc::new(Mutex::new(child));
-    let done = Arc::new(Mutex::new(false));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
     {
         let child = child.clone();
         let done = done.clone();
         let _ = std::thread::Builder::new().name("vietype update watchdog".into()).spawn(move || {
-            std::thread::sleep(Duration::from_secs(WAIT_S));
-            if !*done.lock().unwrap_or_else(|e| e.into_inner()) {
+            let (lock, cvar) = &*done;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar.wait_timeout_while(guard, Duration::from_secs(WAIT_S), |d| !*d).unwrap_or_else(|e| e.into_inner());
+            if !*guard {
                 if let Ok(mut c) = child.lock() {
                     let _ = c.kill();
                 }
@@ -456,7 +477,11 @@ pub fn fetch() -> i32 {
         }
         c.wait()
     };
-    *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    {
+        let (lock, cvar) = &*done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
     match status {
         // A full read that was cut on purpose still counts: the assets come first.
         Ok(st) if st.success() || body.len() >= MAX_BODY => answer(&body),
@@ -583,7 +608,10 @@ mod tests {
         assert!(!a.iter().any(|x| x.contains(env!("CARGO_PKG_VERSION"))));
         assert!(!a.iter().any(|x| x == "-L" || x == "--location"));
         assert_eq!(core::API_URL, "https://api.github.com/repos/tuanopoly/vietype/releases/latest");
+        assert!(a.iter().any(|x| x == "--tlsv1.2"));
         assert!(RELEASE_PAGE.starts_with(core::RELEASES_URL));
+        assert_eq!(release_url("0.8.1"), "https://github.com/tuanopoly/vietype/releases/tag/v0.8.1");
+        assert_eq!(release_url(""), RELEASE_PAGE);
     }
 
     #[test]

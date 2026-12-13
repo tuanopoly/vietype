@@ -217,7 +217,7 @@ impl Icon {
     /// Size in points.
     pub fn size(self) -> (f64, f64) {
         match self {
-            Icon::NoPermission => (37.0, 16.0),
+            Icon::NoPermission => (38.0, 16.0),
             _ => (24.0, 16.0),
         }
     }
@@ -492,12 +492,14 @@ pub fn secure_input_app() -> Option<String> {
 }
 
 extern "C" fn menu_action(_this: Id, _cmd: Sel, sender: Id) {
-    let tag: NSInteger = unsafe { msg0(sender, sel("tag")) };
-    if let Some(c) = Cmd::from_tag(tag) {
-        // After the menu closed and this callback returned: a command may
-        // open a window or quit.
-        app::defer(move || run_command(c));
-    }
+    let _ = std::panic::catch_unwind(|| {
+        let tag: NSInteger = unsafe { msg0(sender, sel("tag")) };
+        if let Some(c) = Cmd::from_tag(tag) {
+            // After the menu closed and this callback returned: a command may
+            // open a window or quit.
+            app::defer(move || run_command(c));
+        }
+    });
 }
 
 extern "C" fn menu_needs_update(_this: Id, _cmd: Sel, _menu: Id) {

@@ -302,6 +302,7 @@ fn layout(win: Id, page: Page, status: Status, primary: Id, secondary: Id) -> f6
     ui::set_frame(b1, objc::NSRect::new(WIDTH - PAD - bw1, y, bw1, s1.height));
     if let Some(t2) = t2 {
         let b2 = ui::button(view, t2, secondary, false);
+        ui::set_escape(b2);
         let s2 = ui::button_size(b2);
         let bw2 = s2.width.max(90.0);
         ui::set_frame(b2, objc::NSRect::new(WIDTH - PAD - bw1 - 12.0 - bw2, y, bw2, s2.height));

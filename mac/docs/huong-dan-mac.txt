@@ -253,7 +253,7 @@ Báo lỗi và góp ý
 Lưu ý trên Mac
 - Trong Safari và Chrome, Cmd+Z đi lùi qua từng bước vietype đã sửa, không xóa nguyên
   chữ một lần. Ví dụ sau khi gõ "tiếng", bấm Cmd+Z có thể thấy "tiêng", bấm thêm thì thấy
-  "tie". Bấm Cmd+Z thêm vài lần, hoặc xóa chữ đó bằng Delete. Trong TextEdit và Notes, Cmd+Z
+  "tie". Bấm Cmd+Z thêm vài lần, hoặc xóa chữ đó bằng Delete. Trong TextEdit, Cmd+Z
   làm việc như bình thường.
 - Trong ô tìm kiếm của trang web trên Chrome, Cmd+Z có thể để lại một khoảng trắng hẹp.
   Xóa nó bằng Delete.
@@ -266,8 +266,8 @@ Lưu ý trên Mac
   dòng có thể bị đổi (zoo -> zô). Trong câu tiếng Anh, như "the zoo", chữ đó được giữ nguyên.
 - Phím do ứng dụng khác gửi (bàn phím ảo, ứng dụng tự điền) cũng đi qua Telex như phím bạn
   gõ.
-- Đã thử: TextEdit, Notes, Terminal, Safari (ô văn bản, ô nhập, thanh địa chỉ) và Chrome
-  (ô văn bản, ô nhập, thanh địa chỉ). Chưa thử: Mail, Messages, Zalo, Messenger, Telegram,
+- Đã thử: TextEdit, Terminal, Safari (ô văn bản, ô nhập, thanh địa chỉ) và Chrome
+  (ô văn bản, ô nhập, thanh địa chỉ). Chưa thử: Notes, Mail, Messages, Zalo, Messenger, Telegram,
   Slack, Discord, Microsoft Word, Firefox và các ứng dụng khác. Mail và các ứng dụng dùng
   cùng bộ hiển thị với Safari có thể gặp lỗi sửa chữ mà Safari từng gặp. Nếu thấy chữ sai
   trong một ứng dụng, hãy báo lỗi và ghi tên ứng dụng đó.

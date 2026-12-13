@@ -66,7 +66,7 @@ for a in arm64 x86_64; do
     MINOS=$(otool -arch $a -l "$BIN" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')
     if [ "$MINOS" = "13.0" ]; then ok "$a: minos $MINOS"; else bad "$a: minos ${MINOS:-?} (want 13.0)"; fi
 done
-LIBS=$(otool -L "$BIN" | grep -v ':$' | awk '{print $1}' | sort -u)
+LIBS=$(otool -arch all -L "$BIN" | grep -v ':$' | awk '{print $1}' | sort -u)
 OTHER=$(echo "$LIBS" | grep -vE '^(/System/Library/|/usr/lib/)' || true)
 if [ -z "$OTHER" ]; then ok "links only system libraries ($(echo "$LIBS" | grep -c .) of them)"; else bad "links non-system libraries: $OTHER"; fi
 
@@ -103,11 +103,14 @@ else
 fi
 
 # 7
-if [ "$("$BIN" --dry-run 'tieengs ' 2>/dev/null)" = "tiếng " ]; then ok "runs as arm64: dry run gives \"tiếng \""; else bad "the arm64 binary does not run a dry run"; fi
-if arch -x86_64 /usr/bin/true 2>/dev/null; then
-    if [ "$(arch -x86_64 "$BIN" --dry-run 'tieengs ' 2>/dev/null)" = "tiếng " ]; then ok "runs as x86_64 (Rosetta): dry run gives \"tiếng \""; else bad "the x86_64 binary does not run a dry run"; fi
-else
-    echo "     x86_64 not run: Rosetta is not installed (softwareupdate --install-rosetta)"
+HOST_ARCH=$(uname -m)
+if [ "$("$BIN" --dry-run 'tieengs ' 2>/dev/null)" = "tiếng " ]; then ok "runs as $HOST_ARCH: dry run gives \"tiếng \""; else bad "the $HOST_ARCH binary does not run a dry run"; fi
+if [ "$HOST_ARCH" = "arm64" ]; then
+    if arch -x86_64 /usr/bin/true 2>/dev/null; then
+        if [ "$(arch -x86_64 "$BIN" --dry-run 'tieengs ' 2>/dev/null)" = "tiếng " ]; then ok "runs as x86_64 (Rosetta): dry run gives \"tiếng \""; else bad "the x86_64 binary does not run a dry run"; fi
+    else
+        echo "     x86_64 not run: Rosetta is not installed (softwareupdate --install-rosetta)"
+    fi
 fi
 
 # 8
@@ -121,7 +124,8 @@ else bad "SHA256SUMS line for $ZIP does not verify"; fi
 X=$(mktemp -d)
 ditto -x -k "$ZIP" "$X"
 if [ -x "$X/vietype.app/Contents/MacOS/vietype" ] && cmp -s "$X/vietype.app/Contents/MacOS/vietype" "$BIN" \
-    && codesign --verify --deep --strict "$X/vietype.app" 2>/dev/null; then ok "zip holds vietype.app with the same binary, signature verifies"
+    && codesign --verify --deep --strict "$X/vietype.app" 2>/dev/null \
+    && (cd "$X" && grep -F "  vietype.app/Contents/MacOS/vietype" "$ROOT/dist/SHA256SUMS" | shasum -a 256 -c - >/dev/null 2>&1); then ok "zip holds vietype.app with the same binary, signature and SHA256SUMS verify"
 else bad "the zip's vietype.app differs or does not verify"; fi
 rm -rf "$X"
 

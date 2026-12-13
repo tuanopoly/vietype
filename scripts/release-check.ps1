@@ -41,7 +41,7 @@ if ($dirty.Count -eq 0) { Ok 'git: no uncommitted change' } else { Bad "git: $($
 # 2
 $cargo = Get-Content rust\Cargo.toml -Raw
 $tray = Get-Content rust\src\tray_app.rs -Raw
-if ($cargo.Contains("version = ""$Version""") -and $tray.Contains("pub const VERSION: &str = ""$Version"";")) { Ok "version $Version in rust\Cargo.toml and rust\src\tray_app.rs" }
+if ($cargo.Contains("version = ""$Version""") -and ($tray.Contains('pub const VERSION: &str = env!("CARGO_PKG_VERSION");') -or $tray.Contains("pub const VERSION: &str = ""$Version"";"))) { Ok "version $Version in rust\Cargo.toml and rust\src\tray_app.rs" }
 else { Bad "rust\Cargo.toml or rust\src\tray_app.rs does not carry version $Version" }
 
 # 3

@@ -289,6 +289,11 @@ impl Hook {
     }
 
     pub fn on_mouse_down(&mut self) {
+        if self.ctrl_down || self.shift_down {
+            self.combo_dirty = true;
+            self.combo_armed = false;
+        }
+        self.shift_tap_clean = false;
         self.reset();
     }
 
@@ -1243,5 +1248,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ctrl_shift_click_does_not_toggle() {
+        let mut h = Hook::new(InputMethod::Telex, None);
+        assert!(h.enabled);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let both = Mods { ctrl: true, shift: true, ..Mods::default() };
+        let shift = Mods { shift: true, ..Mods::default() };
+        let none = Mods::default();
+        assert_eq!(h.on_flags(ctrl, 10, 1, false), ModEvent::Nothing);
+        assert_eq!(h.on_flags(both, 20, 1, false), ModEvent::Nothing);
+        h.on_mouse_down();
+        assert_eq!(h.on_flags(shift, 30, 1, false), ModEvent::Nothing);
+        assert_eq!(h.on_flags(none, 40, 1, false), ModEvent::Nothing);
+        assert!(h.enabled, "Ctrl+Shift+Click must not toggle Vietnamese");
     }
 }

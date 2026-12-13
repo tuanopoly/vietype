@@ -104,7 +104,20 @@ pub fn is_webkit_browser(path: &str) -> bool {
 
 /// Terminal emulators whose text view is read for password prompts.
 pub fn is_terminal_app(path: &str) -> bool {
-    path.ends_with("/Terminal.app/Contents/MacOS/Terminal") || path.ends_with("/iTerm.app/Contents/MacOS/iTerm2")
+    [
+        "/Terminal.app/Contents/MacOS/Terminal",
+        "/iTerm.app/Contents/MacOS/iTerm2",
+        "/Ghostty.app/Contents/MacOS/ghostty",
+        "/Warp.app/Contents/MacOS/stable",
+        "/kitty.app/Contents/MacOS/kitty",
+        "/Alacritty.app/Contents/MacOS/alacritty",
+        "/WezTerm.app/Contents/MacOS/wezterm-gui",
+        "/Hyper.app/Contents/MacOS/Hyper",
+        "/Tabby.app/Contents/MacOS/Tabby",
+        "/Rio.app/Contents/MacOS/rio",
+    ]
+    .iter()
+    .any(|s| path.ends_with(s))
 }
 
 /// A field that holds a password, as Accessibility names it: NSSecureTextField
@@ -266,6 +279,28 @@ fn units_of(v: &Owned) -> Option<Vec<u16>> {
     }
 }
 
+fn slice_before_caret(v: &Owned, loc: CFIndex, k: CFIndex) -> Option<String> {
+    unsafe {
+        if CFGetTypeID(v.0) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(v.0);
+        if loc < 0 || k < 0 || loc > len || k > loc {
+            return None;
+        }
+        let start = loc - k;
+        let mut buf = vec![0u16; k as usize];
+        if k > 0 {
+            CFStringGetCharacters(v.0, CFRange { location: start, length: k }, buf.as_mut_ptr());
+        }
+        let drop_lead = start > 0 && buf.first().is_some_and(|u| (0xDC00..0xE000).contains(u));
+        let max_u = buf.len().saturating_sub(usize::from(drop_lead));
+        let s = utf16_tail(&buf, buf.len(), max_u);
+        buf.fill(0);
+        Some(s)
+    }
+}
+
 fn range_of(v: &Owned) -> Option<CFRange> {
     let mut r = CFRange::default();
     let ok = unsafe { AXValueGetValue(v.0, kAXValueTypeCFRange, &mut r as *mut CFRange as *mut c_void) };
@@ -329,6 +364,38 @@ pub struct Ax {
     /// Edits dropped as password fields, by rule.
     pub secure_fields: u32,
     pub prompts: u32,
+}
+
+impl Drop for Ax {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sys.is_null() {
+                CFRelease(self.sys as CFTypeRef);
+            }
+            for s in [
+                self.names.focused_app,
+                self.names.focused,
+                self.names.autocomplete,
+                self.names.role,
+                self.names.subrole,
+                self.names.parent,
+                self.names.selected_range,
+                self.names.string_for_range,
+                self.names.value,
+                self.names.manual,
+                self.names.web_area,
+            ] {
+                if !s.is_null() {
+                    CFRelease(s as CFTypeRef);
+                }
+            }
+            for (_, a) in self.apps.drain(..) {
+                if !a.is_null() {
+                    CFRelease(a as CFTypeRef);
+                }
+            }
+        }
+    }
 }
 
 /// One read of the focused element.
@@ -543,16 +610,14 @@ impl Ax {
                 }
             }
         }
-        // No AXStringForRange: cut it out of the whole value.
-        let units = copy_attr(el, n.value).and_then(|v| units_of(&v));
-        match units {
-            Some(mut u) if (loc as usize) <= u.len() => {
-                let s = utf16_tail(&u, loc as usize, k as usize);
-                u.fill(0);
-                (Some(s), sel)
+        // No AXStringForRange: read only the k UTF-16 units before loc directly
+        // from AXValue (avoids copying megabytes from large editors/terminals).
+        if let Some(v) = copy_attr(el, n.value) {
+            if let Some(s) = slice_before_caret(&v, loc, k) {
+                return (Some(s), sel);
             }
-            _ => (None, sel),
         }
+        (None, sel)
     }
 
     /// Opens the AX connection to `pid` when it comes to the front (apps.rs),
@@ -582,6 +647,7 @@ impl Ax {
             if webkit {
                 self.in_web_area(el);
             }
+            unsafe { AXUIElementSetMessagingTimeout(el.0, 0.0) };
         }
         // 0: back to the global 30 ms timeout.
         unsafe { AXUIElementSetMessagingTimeout(app, 0.0) };
@@ -664,14 +730,13 @@ impl Ax {
         let password = terminal && sel.length == 0 && before.as_deref().is_some_and(terminal_prompt);
         if self.verbose {
             eprintln!(
-                "ax: role={:?} sub={:?} up={:?} autocomplete={:?} sel_len={} before={:?}{}",
+                "ax: role={:?} sub={:?} up={:?} autocomplete={:?} sel_len={} before_len={}{}",
                 role,
                 subrole,
                 anc,
                 ac_value,
                 sel.length,
-                // A password prompt's line is not logged past the prompt.
-                if password { None } else { before.as_deref() },
+                before.as_ref().map_or(0, |b| b.chars().count()),
                 if password { " password prompt" } else { "" }
             );
         }
@@ -721,7 +786,12 @@ impl Ax {
             return Field::default();
         };
         if self.verbose {
-            eprintln!("ax: safari web field, caret=({},{}) before={:?}", sel.location, sel.length, b);
+            eprintln!(
+                "ax: safari web field, caret=({},{}) before_len={}",
+                sel.location,
+                sel.length,
+                b.chars().count()
+            );
         }
         self.web = Some(WebField { el, caret: (sel.location, sel.length), before: b.clone() });
         Field { before: Some(b), autocomplete: None, replace: true, password: false }
@@ -902,6 +972,11 @@ mod tests {
         assert_eq!(kind_of("/Applications/Safari.app/Contents/MacOS/Safari"), Kind::Safari);
         assert_eq!(kind_of("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"), Kind::Terminal);
         assert_eq!(kind_of("/Applications/iTerm.app/Contents/MacOS/iTerm2"), Kind::Terminal);
+        assert_eq!(kind_of("/Applications/Ghostty.app/Contents/MacOS/ghostty"), Kind::Terminal);
+        assert_eq!(kind_of("/Applications/Warp.app/Contents/MacOS/stable"), Kind::Terminal);
+        assert_eq!(kind_of("/Applications/kitty.app/Contents/MacOS/kitty"), Kind::Terminal);
+        assert_eq!(kind_of("/Applications/Alacritty.app/Contents/MacOS/alacritty"), Kind::Terminal);
+        assert_eq!(kind_of("/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"), Kind::Terminal);
         assert_eq!(kind_of("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"), Kind::Other);
     }
 

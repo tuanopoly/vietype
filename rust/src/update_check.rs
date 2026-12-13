@@ -2,7 +2,7 @@
 // app with network code, and the network code is one function, fetch(). fetch() runs only
 // in a process of its own, "vietype.exe --check-update", which main() sends here before it
 // starts the app: that process has no keyboard hook, reads no setting and never holds typed
-// text. It sends one request, the same for every copy of the app, reads at most 64 KB of the
+// text. It sends one request, the same for every copy of the app, reads at most 256 KB of the
 // answer as bytes, takes three numbers from it and ends. The three numbers are its exit code.
 
 pub const API_URL: &str = "https://api.github.com/repos/tuanopoly/vietype/releases/latest";
@@ -11,7 +11,8 @@ pub const AGENT: &str = "vietype";
 pub const CHILD_SWITCH: &str = "--check-update";
 
 pub const NO_ANSWER: i32 = 0;
-pub const MAX_BODY: usize = 65536;
+pub const NO_PLATFORM_BUILD: i32 = 1;
+pub const MAX_BODY: usize = 262144;
 pub const REQUEST_MS: i32 = 10000;
 pub const CHILD_MS: u64 = 20000;
 pub const WAIT_MS: u32 = 25000;
@@ -85,6 +86,13 @@ pub fn status(on: bool, asked: bool, latest: i32, current: i32, when: &str) -> S
     if !asked {
         return "Tự kiểm tra bản mới: đang bật, chưa hỏi GitHub lần nào.".to_string();
     }
+    if latest == NO_PLATFORM_BUILD {
+        let cur_s = text(current).unwrap_or_default();
+        return format!(
+            "Lần hỏi gần nhất ({}): bản mới nhất trên GitHub chưa có bản cho Windows. Bạn đang dùng bản {}.",
+            when, cur_s
+        );
+    }
     if !is_version(latest) {
         return format!(
             "Lần hỏi gần nhất ({}) không có câu trả lời. vietype sẽ hỏi lại sau một ngày.",
@@ -153,6 +161,124 @@ pub fn parse_tag(body: &[u8]) -> i32 {
         return NO_ANSWER;
     }
     code
+}
+
+pub fn merge_result(prev: i32, code: i32, current: i32) -> i32 {
+    if is_version(code) || code == NO_PLATFORM_BUILD {
+        code
+    } else if newer(prev, current) {
+        prev
+    } else {
+        NO_ANSWER
+    }
+}
+
+/// True if the release JSON lists an asset named exactly `expected_name` in its
+/// top-level `"assets"` array. Tracks JSON string boundaries, escapes, and
+/// brace/bracket depth so `"assets"` inside another string or nested object
+/// cannot match.
+pub fn has_asset(body: &[u8], expected_name: &str) -> bool {
+    let mut pos = skip_ws(body, 0);
+    if body.get(pos) != Some(&b'{') {
+        return false;
+    }
+    pos += 1;
+    let mut depth = 1usize; // 1 = top-level release object
+    let mut in_assets_array = false;
+    let mut last_key_assets = false;
+    let mut last_key_name = false;
+
+    while pos < body.len() {
+        match body[pos] {
+            b'"' => {
+                let start = pos + 1;
+                let mut i = start;
+                while i < body.len() && body[i] != b'"' {
+                    if body[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= body.len() {
+                    return false;
+                }
+                let s = &body[start..i];
+                pos = i + 1;
+                let after = skip_ws(body, pos);
+                let is_key = body.get(after) == Some(&b':');
+                if !in_assets_array {
+                    if is_key {
+                        last_key_assets = depth == 1 && s == b"assets";
+                    } else {
+                        last_key_assets = false;
+                    }
+                } else if is_key {
+                    // depth 1 = release object, depth 2 = "assets" array, depth 3 = asset object
+                    last_key_name = depth == 3 && s == b"name";
+                } else {
+                    if last_key_name && depth == 3 && s == expected_name.as_bytes() {
+                        return true;
+                    }
+                    last_key_name = false;
+                }
+                continue;
+            }
+            b'[' => {
+                if !in_assets_array && depth == 1 && last_key_assets {
+                    in_assets_array = true;
+                }
+                last_key_assets = false;
+                last_key_name = false;
+                depth += 1;
+            }
+            b'{' => {
+                last_key_assets = false;
+                last_key_name = false;
+                depth += 1;
+            }
+            b']' | b'}' => {
+                last_key_assets = false;
+                last_key_name = false;
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if in_assets_array && depth == 1 {
+                    return false;
+                }
+                if depth == 0 {
+                    return false;
+                }
+            }
+            b':' | b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => {
+                last_key_assets = false;
+                last_key_name = false;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+pub fn parse_release(body: &[u8], asset_prefix: &str) -> i32 {
+    let code = parse_tag(body);
+    let Some(ver) = text(code) else {
+        return NO_ANSWER;
+    };
+    let expected = format!("{}{}.zip", asset_prefix, ver);
+    if has_asset(body, &expected) {
+        code
+    } else {
+        NO_PLATFORM_BUILD
+    }
+}
+
+fn skip_ws(b: &[u8], mut pos: usize) -> usize {
+    while pos < b.len() && matches!(b[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    pos
 }
 
 fn skip_space(b: &[u8], mut pos: usize) -> usize {
@@ -394,7 +520,7 @@ fn fetch() -> i32 {
                     }
                     total += read as usize;
                 }
-                code = parse_tag(&body[..total]);
+                code = parse_release(&body[..total], "vietype-v");
             }
         }
 

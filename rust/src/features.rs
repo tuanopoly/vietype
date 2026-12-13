@@ -220,7 +220,7 @@ pub fn clean_expansion(text: &str) -> String {
         if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
             continue;
         }
-        if utf16_len >= MAX_EXPANSION {
+        if utf16_len + c.len_utf16() > MAX_EXPANSION {
             break;
         }
         out.push(c);

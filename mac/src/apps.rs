@@ -303,7 +303,9 @@ pub fn secure_input_pid() -> Option<i32> {
                     continue;
                 }
                 found = number_of(CFDictionaryGetValue(d, pid_key)).and_then(|p| i32::try_from(p).ok());
-                break;
+                if found.is_some() {
+                    break;
+                }
             }
         }
         CFRelease(arr);
@@ -350,11 +352,30 @@ pub fn named_holder(held: Option<i32>, own_pid: i32) -> Option<i32> {
     held.filter(|&p| p > 0 && p != own_pid)
 }
 
+/// System auth processes that legitimately hold Secure Input for Touch ID,
+/// sudo, or keychain dialogs without becoming the activated front app.
+fn is_system_auth_process(pid: i32) -> bool {
+    let Some(path) = pid_path(pid) else { return false };
+    matches!(file_name(&path), "SecurityAgent" | "coreautha" | "loginwindow")
+}
+
 fn secure_tick() {
     let now = T0.with(|t| t.elapsed().as_secs_f64());
     let on = secure_input();
     let front_pid = FRONT.with(|f| f.borrow().as_ref().map(|a| a.pid)).unwrap_or(0);
-    let held = SECURE.with(|w| w.borrow_mut().tick(now, on, || tap::focused_is_password(front_pid), secure_input_pid));
+    let held = SECURE.with(|w| {
+        w.borrow_mut().tick(
+            now,
+            on,
+            || {
+                if secure_input_pid().is_some_and(is_system_auth_process) {
+                    return Some(true);
+                }
+                tap::focused_is_password(front_pid)
+            },
+            secure_input_pid,
+        )
+    });
     let pid = held.unwrap_or(0);
     if state::with(|s| s.flags.secure_input_pid) == pid {
         return;

@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 
 use crate::objc::{self, sel, Id, NSRect, NIL};
-use crate::{app, menu, settings, state, ui};
+use crate::{app, menu, settings, state, ui, update};
 
 pub const GITHUB_URL: &str = "https://github.com/tuanopoly/vietype";
 pub const RELEASES_URL: &str = "https://github.com/tuanopoly/vietype/releases";
@@ -83,7 +83,15 @@ thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
 
-fn layout(win: Id, update_check: bool, update: Option<&str>, github: Id, download: Id, close: Id) -> f64 {
+fn layout(
+    win: Id,
+    update_check: bool,
+    update: Option<&str>,
+    status: Option<&str>,
+    github: Id,
+    download: Id,
+    close: Id,
+) -> f64 {
     let view: Id = unsafe { objc::msg0(win, sel("contentView")) };
     ui::clear(view);
     let w = WIDTH - 2.0 * PAD;
@@ -94,7 +102,13 @@ fn layout(win: Id, update_check: bool, update: Option<&str>, github: Id, downloa
     unsafe { objc::release(img) };
     let tx = PAD + sz.width + 10.0;
     let mut prev: Option<Kind> = None;
-    for (kind, text) in blocks(app::VERSION, update_check, update) {
+    let mut rows = blocks(app::VERSION, update_check, update);
+    if let Some(st) = status.filter(|s| !s.is_empty()) {
+        if let Some(rule_pos) = rows.iter().position(|(k, _)| *k == Kind::Rule) {
+            rows.insert(rule_pos, (Kind::Small, st.to_string()));
+        }
+    }
+    for (kind, text) in rows {
         let gap = match (prev, kind) {
             (None, _) => 0.0,
             (Some(Kind::Title), _) => 2.0,
@@ -106,24 +120,25 @@ fn layout(win: Id, update_check: bool, update: Option<&str>, github: Id, downloa
         let (x, ww) = if matches!(kind, Kind::Title | Kind::Version) { (tx, w - (tx - PAD)) } else { (PAD, w) };
         y += match kind {
             Kind::Title => ui::label(view, &text, x, y, ww, ui::Style(20.0, true, ui::Tone::Primary)),
-            Kind::Version => ui::label(view, &text, x, y, ww, ui::Style(12.0, false, ui::Tone::Secondary)),
+            Kind::Version => ui::selectable_label(view, &text, x, y, ww, ui::Style(12.0, false, ui::Tone::Secondary)),
             Kind::Body => ui::label(view, &text, x, y, ww, ui::Style(13.0, false, ui::Tone::Primary)),
             Kind::Accent => ui::label(view, &text, x, y, ww, ui::Style(13.0, true, ui::Tone::Accent)),
-            Kind::Small => ui::label(view, &text, x, y, ww, ui::Style(11.0, false, ui::Tone::Secondary)),
+            Kind::Small => ui::selectable_label(view, &text, x, y, ww, ui::Style(11.0, false, ui::Tone::Secondary)),
             Kind::EnBody => ui::label(view, &text, x, y, ww, ui::Style(11.0, false, ui::Tone::Secondary)),
             Kind::Rule => ui::separator(view, x, y, ww),
         };
         prev = Some(kind);
     }
     y += 20.0;
-    let b_close = ui::button(view, "Đóng (Close)", close, update.is_none());
+    let b_close = ui::button(view, "Đóng (Close)", close, true);
+    ui::set_escape(b_close);
     let s = ui::button_size(b_close);
     let bw = s.width.max(90.0);
     let mut right = WIDTH - PAD;
     ui::set_frame(b_close, NSRect::new(right - bw, y, bw, s.height));
     right -= bw + 12.0;
     if update.is_some() {
-        let b = ui::button(view, "Tải bản mới (Download)", download, true);
+        let b = ui::button(view, "Tải bản mới (Download)", download, false);
         let s2 = ui::button_size(b);
         ui::set_frame(b, NSRect::new(right - s2.width, y, s2.width, s2.height));
     }
@@ -154,23 +169,26 @@ fn targets() -> (Id, Id, Id) {
 
 /// Opens the About window.
 pub fn show() {
-    if UI.with(|u| u.borrow().is_none()) {
-        let win = ui::window("Giới thiệu vietype", WIDTH, 300.0);
-        let (github, download, close) = targets();
-        UI.with(|u| *u.borrow_mut() = Some(Ui { win, github, download, close }));
-    }
-    let update_check = state::with(|s| s.update_check);
-    let update = menu::update_available().map(|(v, _)| v).filter(|_| update_check);
-    let Some((win, g, d, c)) = UI.with(|u| u.borrow().as_ref().map(|u| (u.win, u.github, u.download, u.close))) else {
-        return;
-    };
-    let was_visible = ui::is_visible(win);
-    let h = layout(win, update_check, update.as_deref(), g, d, c);
-    ui::set_content_height(win, WIDTH, h);
-    if !was_visible {
-        unsafe { objc::msg0::<()>(win, sel("center")) };
-    }
-    ui::bring_to_front(win);
+    objc::autoreleasepool(|| {
+        if UI.with(|u| u.borrow().is_none()) {
+            let win = ui::window("Giới thiệu vietype", WIDTH, 300.0);
+            let (github, download, close) = targets();
+            UI.with(|u| *u.borrow_mut() = Some(Ui { win, github, download, close }));
+        }
+        let update_check = state::with(|s| s.update_check);
+        let update_ver = menu::update_available().map(|(v, _)| v).filter(|_| update_check);
+        let status = update::status_text();
+        let Some((win, g, d, c)) = UI.with(|u| u.borrow().as_ref().map(|u| (u.win, u.github, u.download, u.close))) else {
+            return;
+        };
+        let was_visible = ui::is_visible(win);
+        let h = layout(win, update_check, update_ver.as_deref(), Some(&status), g, d, c);
+        ui::set_content_height(win, WIDTH, h);
+        if !was_visible {
+            unsafe { objc::msg0::<()>(win, sel("center")) };
+        }
+        ui::bring_to_front(win);
+    });
 }
 
 /// Renders the window to PNG in `dir`: light, dark, and with an update.
@@ -178,10 +196,10 @@ pub fn write_previews(dir: &str) -> Result<Vec<String>, String> {
     let (g, d, c) = targets();
     let mut out = Vec::new();
     for (dark, look) in [(false, "light"), (true, "dark")] {
-        for (update, name) in [(None, "about"), (Some("0.8.1"), "about-update")] {
+        for (update, name) in [(None, "about"), (Some("0.8.2"), "about-update")] {
             let win = ui::window("Giới thiệu vietype", WIDTH, 300.0);
             ui::set_appearance(win, dark);
-            let h = layout(win, true, update, g, d, c);
+            let h = layout(win, true, update, None, g, d, c);
             ui::set_content_height(win, WIDTH, h);
             let view: Id = unsafe { objc::msg0(win, sel("contentView")) };
             let p = format!("{}/{}-{}.png", dir, name, look);
