@@ -400,7 +400,7 @@ static class HookCaptureTest
             Case("tests ", "tests ");
             Case("google ", "google ");
             Case("ko ", "không ");
-            Case("Ko ", "không ");
+            Case("Ko ", "Không ");
             Case("dc bn ", "được bạn ");
             Case("dc banj ", "được bạn ");
             Case("khoong ", "không ");
