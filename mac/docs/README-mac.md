@@ -10,8 +10,18 @@ It has been tested on macOS 27 only.
 
 ## Install
 
-1. Download `vietype-mac-v0.9.0.zip` from the [Releases page](../../releases).
-2. Open the zip. Drag `vietype.app` into Applications. Do not run it from Downloads: macOS ties the
+With [Homebrew](https://brew.sh), one command installs vietype into Applications:
+
+```
+brew install --cask tuanopoly/tap/vietype
+```
+
+Then go to step 3. To install by hand:
+
+1. Download `vietype-mac-v0.9.0.dmg` from the [Releases page](../../releases).
+2. Open the disk image. Drag `vietype.app` onto the Applications link. (The release also has
+   `vietype-mac-v0.9.0.zip` with the same app: open the zip and drag `vietype.app` into
+   Applications.) Do not run it from Downloads: macOS ties the
    permission to the app where it is.
 3. Open vietype from Applications. The release is signed with a Developer ID and notarized, so
    macOS asks once whether to open an app downloaded from the Internet. Click Open. If macOS says
@@ -20,7 +30,7 @@ It has been tested on macOS 27 only.
 An icon appears in the menu bar: `VI` in a filled box while Vietnamese is on, `EN` in an outlined
 box while it is off. There is no Dock icon.
 
-To check the download, run `shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.zip` and compare the
+To check the download, run `shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.dmg` (or the zip) and compare the
 result with the SHA-256 in the release notes on the Releases page.
 
 ## Permission
@@ -138,7 +148,8 @@ name ends in `.reg`, which Windows can import with a double-click.
 ## Uninstall
 
 1. In the menu, untick "Khởi động cùng macOS", then pick "Thoát".
-2. Move `vietype.app` from Applications to the Trash.
+2. Move `vietype.app` from Applications to the Trash, or run `brew uninstall --cask vietype` if
+   Homebrew installed it.
 3. Remove vietype from Privacy & Security > Accessibility (select it, click -).
 4. `defaults delete com.tuanopoly.vietype` removes the settings.
 5. `rm -r ~/Library/Application\ Support/vietype` removes crash reports.

@@ -9,6 +9,7 @@ packaging/build-app.sh        # dist/vietype.app, universal, signed (Developer I
 packaging/notarize.sh         # Apple notarization + staple + Gatekeeper check (Developer ID only)
 packaging/make-release.sh     # dist/vietype-mac-v<version>.zip + dist/SHA256SUMS (refuses unless notarized)
 packaging/make-release.sh --unsigned-test   # a test zip of any build, never a release
+packaging/make-dmg.sh         # dist/vietype-mac-v<version>.dmg, signed, notarized, stapled (after the zip)
 packaging/release-check.sh    # tests, clippy, build, every check below, the zip
 packaging/release-check.sh --no-build       # the same on the app as it is (after notarize.sh)
 swift packaging/make-icon.swift assets/AppIcon.png   # redraws the icon master (rarely)
@@ -83,6 +84,15 @@ counts a release as a Mac update only when it has an asset named
 `vietype-mac-v<version>.zip`. A release without it stays invisible to Mac
 users, so the Windows and Mac versions can move at their own pace. Put the
 two SHA-256 lines in the release notes.
+
+Then `packaging/make-dmg.sh` makes `dist/vietype-mac-v<version>.dmg` from the
+same `dist/vietype.app` (it never rebuilds, so the binary matches the zip's),
+signs, notarizes and staples the image, and adds its line to
+`dist/SHA256SUMS`. Upload it to the same release and add its SHA-256 to the
+notes. The Homebrew cask in `tuanopoly/homebrew-tap` (`Casks/vietype.rb`)
+installs from this disk image: for a new version, set its `version` and
+`sha256` and push. The update check ignores the `.dmg`; it still looks for
+the zip.
 
 The checks (`release-check.sh`): no uncommitted change; `cargo test`;
 `cargo clippy --all-targets -D warnings`; the build; `lipo -archs` has arm64

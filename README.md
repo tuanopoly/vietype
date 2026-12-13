@@ -11,7 +11,17 @@ vietype types Vietnamese on Windows and macOS with Telex or VNI, and tells Engli
 
 ## Download and install
 
-Get the latest `v0.9.0` release from the [Releases page](https://github.com/tuanopoly/vietype/releases).
+Get the latest `v0.9.0` release from the [Releases page](https://github.com/tuanopoly/vietype/releases), or use a package manager:
+
+| System | Command or file |
+| --- | --- |
+| macOS, with [Homebrew](https://brew.sh) | `brew install --cask tuanopoly/tap/vietype` |
+| macOS, by hand | `vietype-mac-v0.9.0.dmg`: open it and drag `vietype.app` onto Applications |
+| Windows, with [Scoop](https://scoop.sh) | `scoop install https://raw.githubusercontent.com/tuanopoly/vietype/main/packaging/scoop/vietype.json` |
+| Windows, with WinGet | `winget install tuanopoly.vietype`, once [the package request](https://github.com/microsoft/winget-pkgs/pull/505067) is merged |
+| Windows, by hand | `vietype-v0.9.0.zip`, as below |
+
+Homebrew and the disk image install the same notarized app as the macOS zip. Scoop and WinGet install the same `vietype.exe` as the Windows zip and check its SHA-256 for you. After that, start at the step that opens the app.
 
 ### Windows (`vietype-v0.9.0.zip`)
 
@@ -23,11 +33,11 @@ The zip holds `vietype.exe` and `huong-dan.txt` (a guide in Vietnamese).
 
 A `V` icon appears in the system tray. Press and release Ctrl+Shift alone (or Alt+Z, if you pick it in "Phím bật/tắt tiếng Việt"), or left-click the icon, to switch between Vietnamese (`V`) and English (`E`). Right-click the icon for the menu: Telex or VNI, old or new tone placement (`hòa` or `hoà`), language detection, the toggle and flip keys, words that stay English, text shortcuts, start with Windows, and updates.
 
-### macOS (`vietype-mac-v0.9.0.zip`)
+### macOS (`vietype-mac-v0.9.0.dmg` or `vietype-mac-v0.9.0.zip`)
 
-1. Download `vietype-mac-v0.9.0.zip` from the [Releases page](https://github.com/tuanopoly/vietype/releases).
-2. Check the hash in Terminal with `shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.zip` and compare it with the SHA-256 in the release notes.
-3. Unzip (the zip holds `vietype.app` and `huong-dan-mac.txt`) and drag `vietype.app` into Applications. Do not run it from Downloads: macOS ties the Accessibility permission to the app's location.
+1. Download `vietype-mac-v0.9.0.dmg` (or the zip) from the [Releases page](https://github.com/tuanopoly/vietype/releases).
+2. Check the hash in Terminal with `shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.dmg` and compare it with the SHA-256 in the release notes.
+3. Open the disk image and drag `vietype.app` onto the Applications link. The zip holds the same `vietype.app` and `huong-dan-mac.txt`: unzip it and drag `vietype.app` into Applications. Do not run it from Downloads: macOS ties the Accessibility permission to the app's location.
 4. Open vietype from Applications. Because the release is signed with a Developer ID and notarized, macOS asks once whether to open an app downloaded from the Internet; click Open.
 5. Grant Accessibility permission when the first-run guide appears (System Settings > Privacy & Security > Accessibility > turn on vietype). No restart is needed; the window closes on its own as soon as permission takes effect.
 
