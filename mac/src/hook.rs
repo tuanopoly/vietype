@@ -1,0 +1,1247 @@
+// Platform-free key handling, mirroring vietype's Windows keyboard_hook.rs.
+// The tap (tap.rs) and the dry run (main.rs) both go through Hook, so the
+// logic here is what gets tested without any macOS permission.
+
+use std::sync::Arc;
+
+use vietype::composer::{Composer, Edit};
+use vietype::engine::InputMethod;
+use vietype::features;
+use vietype::lang_model::LangModel;
+
+/// Typed before backspaces so an autocomplete selection (browser address bars)
+/// is replaced first instead of eating a real character. Same as Windows.
+pub const FILLER: char = '\u{202F}';
+pub const DOUBLE_TAP_MS: u64 = 400;
+
+// Keys whose meaning does not depend on the keyboard layout.
+const KC_RETURN: u16 = 36;
+const KC_TAB: u16 = 48;
+const KC_DELETE: u16 = 51;
+const KC_KEYPAD_ENTER: u16 = 76;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Text(char),
+    Backspace,
+    Return,
+    Tab,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KeyIn {
+    pub key: Key,
+    /// Command, Control or Option held.
+    pub shortcut: bool,
+    /// Process the key goes to; a change means focus moved to another app.
+    pub app: i64,
+    /// IsSecureEventInputEnabled() at the time of the key.
+    pub secure: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Out {
+    Backspace,
+    Char(char),
+    /// Re-post the original key (word-end keys, after the edit).
+    Replay,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Pass,
+    Swallow(Vec<Out>),
+}
+
+/// What the focused field reported just before an edit (filled in by ax.rs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Field {
+    /// Text just before the caret (before the selection, if any). None: unknown.
+    pub before: Option<String>,
+    /// The field can show an inline autocomplete selection (address bar,
+    /// search field, combo box), so the filler is needed. None: unknown.
+    pub autocomplete: Option<bool>,
+    /// A Safari web-page field: the tap posts the edit as an AX selection of
+    /// the old characters plus one text event (inject.rs), which replaces any
+    /// selection too, so no filler.
+    pub replace: bool,
+    /// The field takes a password that Secure Input does not hide from
+    /// vietype: an AX secure text field (AXSecureTextField), or a terminal
+    /// line that ends in a password prompt (ax.rs). With `password_check`
+    /// on, the edit is dropped and the key goes through as typed.
+    pub password: bool,
+}
+
+/// Asked once for each edit right before it is posted: every edit with
+/// backspaces (the field check), and with `password_check` on also edits
+/// without any (`want` 0: only `password` is used).
+pub trait FieldProbe {
+    /// `want`: characters before the caret the check needs. `agrees` is the
+    /// check itself; a probe may retry while it fails, because the app can
+    /// still be processing the keys that went before.
+    fn field(&mut self, app: i64, want: usize, agrees: &dyn Fn(&str) -> bool) -> Field;
+}
+
+/// Knows nothing: the old behaviour (no check, filler always). Dry run uses it.
+pub struct NoProbe;
+
+impl FieldProbe for NoProbe {
+    fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+        Field::default()
+    }
+}
+
+/// Characters checked before the ones an edit deletes.
+pub const CHECK_CONTEXT: usize = 3;
+const SCREEN_MAX: usize = 64;
+
+/// How many of the last characters vietype typed an edit's check compares.
+pub fn check_len(screen_len: usize, backspaces: usize) -> usize {
+    screen_len.min(backspaces + CHECK_CONTEXT)
+}
+
+fn same_char(a: char, b: char) -> bool {
+    let single = |c| matches!(c, '\'' | '\u{2018}' | '\u{2019}');
+    let double = |c| matches!(c, '"' | '\u{201C}' | '\u{201D}');
+    let space = |c| matches!(c, ' ' | '\u{A0}');
+    let line = |c| matches!(c, '\n' | '\r');
+    a == b
+        || (single(a) && single(b))
+        || (double(a) && double(b))
+        || (space(a) && space(b))
+        || (line(a) && line(b))
+        // Auto-capitalization (TextEdit) changes case behind vietype's back.
+        || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// True when the text before the caret ends with `tail`, the characters
+/// vietype believes it typed last. Smart quotes, case, NBSP for space and
+/// CR for LF are tolerated: apps make those changes on their own.
+pub fn field_agrees(tail: &[char], before: &str) -> bool {
+    let mut have = before.chars().rev();
+    tail.iter().rev().all(|&want| matches!(have.next(), Some(c) if same_char(c, want)))
+}
+
+/// The filler only goes where an autocomplete selection can sit after the
+/// caret. Unknown fields keep it, as before. The Safari replacement path
+/// never takes it: its selection already covers what the filler is for.
+pub fn use_filler(enabled: bool, f: &Field) -> bool {
+    enabled && !f.replace && f.autocomplete.unwrap_or(true)
+}
+
+pub fn edit_outs_with(ed: &Edit, filler: bool) -> Vec<Out> {
+    let mut v = Vec::with_capacity(ed.backspaces + ed.text.len() + 2);
+    if ed.backspaces > 0 {
+        let n = if filler {
+            v.push(Out::Char(FILLER));
+            ed.backspaces + 1
+        } else {
+            ed.backspaces
+        };
+        v.extend(std::iter::repeat_n(Out::Backspace, n));
+    }
+    v.extend(ed.text.chars().map(Out::Char));
+    v
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    /// Command, Option or Fn.
+    pub other: bool,
+    pub caps: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModEvent {
+    Nothing,
+    Toggled(bool),
+    Edit(Vec<Out>),
+}
+
+/// Turns the layout-translated text of a key-down into a Key.
+pub fn classify(keycode: u16, units: &[u16]) -> Key {
+    match keycode {
+        KC_DELETE => return Key::Backspace,
+        KC_RETURN | KC_KEYPAD_ENTER => return Key::Return,
+        KC_TAB => return Key::Tab,
+        _ => {}
+    }
+    let mut it = char::decode_utf16(units.iter().copied());
+    let c = match (it.next(), it.next()) {
+        (Some(Ok(c)), None) => c,
+        _ => return Key::Other, // empty (dead key) or several characters
+    };
+    match c {
+        '\u{8}' | '\u{7F}' => Key::Backspace,
+        '\r' | '\n' | '\u{3}' => Key::Return,
+        '\t' => Key::Tab,
+        // Arrows, Home, F-keys and so on arrive as private-use characters.
+        '\u{F700}'..='\u{F8FF}' => Key::Other,
+        c if c >= ' ' && c != '\u{7F}' => Key::Text(c),
+        _ => Key::Other,
+    }
+}
+
+fn separator(c: char) -> char {
+    match c {
+        '.' | ',' | ';' | ':' | '?' | '!' => '.',
+        '\'' => '\'',
+        _ => '#',
+    }
+}
+
+/// Test hook: VIETYPE_TEST_SHORTCUTS="vt=vietype;xx=..." adds shortcuts on
+/// top of the configured ones, in the dry run and in `--run`, so the live
+/// suite can type a long expansion without touching saved settings.
+pub fn with_test_shortcuts(mut m: features::ShortcutMap) -> features::ShortcutMap {
+    if let Ok(v) = std::env::var("VIETYPE_TEST_SHORTCUTS") {
+        for pair in v.split(';') {
+            if let Some((k, t)) = pair.split_once('=') {
+                if !k.trim().is_empty() {
+                    m.insert(k.trim().to_string(), t.to_string());
+                }
+            }
+        }
+    }
+    m
+}
+
+pub struct Hook {
+    pub enabled: bool,
+    pub flip_key_enabled: bool,
+    pub filler: bool,
+    /// Setting PasswordCheck: leave keys alone in password fields that macOS
+    /// Secure Input does not cover (see Field::password).
+    pub password_check: bool,
+    pub composer: Composer,
+
+    last_app: i64,
+    mods: Mods,
+    ctrl_down: bool,
+    shift_down: bool,
+    combo_armed: bool,
+    combo_dirty: bool,
+    shift_tap_clean: bool,
+    last_shift_tap: Option<u64>,
+
+    /// What vietype believes it put before the caret since the last reset.
+    screen: Vec<char>,
+    /// The field disagreed with `screen`: leave the rest of this word alone.
+    blind: bool,
+    /// Edits dropped because the field disagreed.
+    pub rejected: u32,
+    /// Edits dropped because the field takes a password.
+    pub passwords: u32,
+}
+
+impl Hook {
+    pub fn new(method: InputMethod, model: Option<Arc<LangModel>>) -> Self {
+        let mut composer = Composer::new();
+        composer.method = method;
+        composer.shortcuts = Some(with_test_shortcuts(features::default_shortcuts()));
+        composer.model = model;
+        Self {
+            enabled: true,
+            flip_key_enabled: true,
+            filler: true,
+            password_check: true,
+            composer,
+            last_app: -1,
+            mods: Mods::default(),
+            ctrl_down: false,
+            shift_down: false,
+            combo_armed: false,
+            combo_dirty: false,
+            shift_tap_clean: false,
+            last_shift_tap: None,
+            screen: Vec::with_capacity(SCREEN_MAX + 8),
+            blind: false,
+            rejected: 0,
+            passwords: 0,
+        }
+    }
+
+    /// The shortcut map (app.rs, from the state), plus any test shortcuts.
+    pub fn set_shortcuts(&mut self, m: features::ShortcutMap) {
+        self.composer.shortcuts = Some(with_test_shortcuts(m));
+    }
+
+    pub fn reset(&mut self) {
+        self.composer.reset();
+        self.last_shift_tap = None;
+        self.screen.fill('\0');
+        self.screen.clear();
+        self.blind = false;
+    }
+
+    /// After the tap was disabled and re-enabled: forget everything, like
+    /// HookWatch::forget on Windows.
+    pub fn forget(&mut self) {
+        self.reset();
+        self.ctrl_down = false;
+        self.shift_down = false;
+        self.combo_armed = false;
+        self.combo_dirty = false;
+        self.shift_tap_clean = false;
+    }
+
+    pub fn on_mouse_down(&mut self) {
+        self.reset();
+    }
+
+    /// An autorepeat key-down (kCGKeyboardEventAutorepeat = 1): the key is
+    /// held. Cocoa text views drop repeats while press-and-hold (the accent
+    /// menu) is on, which is the default; Terminal inserts them. The composer
+    /// cannot know which, so it forgets the word and the tap passes the event
+    /// through untouched. Windows has no such split (a low-level hook sees
+    /// repeats as plain key-downs and every app inserts them), so it feeds
+    /// them to the composer instead.
+    pub fn on_autorepeat(&mut self) {
+        if self.ctrl_down || self.shift_down {
+            self.combo_dirty = true;
+            self.combo_armed = false;
+        }
+        self.shift_tap_clean = false;
+        self.reset();
+    }
+
+    #[cfg(test)]
+    pub fn edit_outs(&self, ed: &Edit) -> Vec<Out> {
+        edit_outs_with(ed, self.filler)
+    }
+
+    /// Records the effect of a key that reaches the app unchanged.
+    fn track(&mut self, key: Key) {
+        match key {
+            Key::Text(c) => self.screen.push(c),
+            Key::Backspace => {
+                self.screen.pop();
+            }
+            // A new line or a focus change (Tab in a browser): start over.
+            Key::Return | Key::Tab => {
+                self.screen.fill('\0');
+                self.screen.clear();
+            }
+            Key::Other => {}
+        }
+        if self.screen.len() > SCREEN_MAX {
+            let cut = self.screen.len() - SCREEN_MAX;
+            self.screen.drain(..cut);
+        }
+    }
+
+    fn track_outs(&mut self, key: Key, outs: &[Out]) {
+        for o in outs {
+            match *o {
+                Out::Backspace => {
+                    self.screen.pop();
+                }
+                Out::Char(c) => self.screen.push(c),
+                Out::Replay => self.track(key),
+            }
+        }
+        self.track(Key::Other);
+    }
+
+    /// Checks the field, then builds the events for an edit. None: the field
+    /// does not hold what vietype typed, so the edit must not be applied.
+    fn edit_with(&mut self, ed: &Edit, replay: Option<Key>, p: &mut dyn FieldProbe) -> Option<Vec<Out>> {
+        let mut filler = self.filler;
+        if ed.backspaces > 0 || self.password_check {
+            let n = if ed.backspaces > 0 { check_len(self.screen.len(), ed.backspaces) } else { 0 };
+            let tail = &self.screen[self.screen.len() - n..];
+            // Read at least the deleted characters: the Safari path selects them.
+            let want = if ed.backspaces > 0 { n.max(ed.backspaces) } else { 0 };
+            let f = p.field(self.last_app, want, &|s: &str| field_agrees(tail, s));
+            if self.password_check && f.password {
+                self.passwords = self.passwords.wrapping_add(1);
+                return None;
+            }
+            if ed.backspaces > 0 {
+                if let Some(before) = &f.before {
+                    if !field_agrees(tail, before) {
+                        self.rejected = self.rejected.wrapping_add(1);
+                        return None;
+                    }
+                }
+                filler = use_filler(filler, &f);
+            }
+        }
+        let mut outs = edit_outs_with(ed, filler);
+        if replay.is_some() {
+            outs.push(Out::Replay);
+        }
+        self.track_outs(replay.unwrap_or(Key::Other), &outs);
+        Some(outs)
+    }
+
+    fn decide(&mut self, e: Option<Edit>, key: Key, replay: bool, p: &mut dyn FieldProbe) -> Decision {
+        let Some(ed) = e else {
+            self.track(key);
+            return Decision::Pass;
+        };
+        match self.edit_with(&ed, replay.then_some(key), p) {
+            Some(outs) => Decision::Swallow(outs),
+            // A full maxlength field rejected the last letters, the app
+            // changed the text, or the field takes a password: pass the key
+            // and leave the rest of the word.
+            None => {
+                self.reset();
+                self.blind = !replay;
+                self.track(key);
+                Decision::Pass
+            }
+        }
+    }
+
+    fn word_end(&mut self, sep: char, key: Key, p: &mut dyn FieldProbe) -> Decision {
+        if self.blind {
+            self.reset();
+            self.track(key);
+            return Decision::Pass;
+        }
+        let e = self.composer.word_end(sep);
+        self.decide(e, key, true, p)
+    }
+
+    pub fn handle_key(&mut self, k: KeyIn) -> Decision {
+        self.handle_key_with(k, &mut NoProbe)
+    }
+
+    pub fn handle_key_with(&mut self, k: KeyIn, p: &mut dyn FieldProbe) -> Decision {
+        if self.ctrl_down || self.shift_down {
+            self.combo_dirty = true;
+            self.combo_armed = false;
+        }
+        self.shift_tap_clean = false;
+        self.last_shift_tap = None;
+
+        if !self.enabled {
+            return Decision::Pass;
+        }
+        if k.app != self.last_app {
+            self.reset();
+            self.last_app = k.app;
+        }
+        if k.secure {
+            self.reset();
+            return Decision::Pass;
+        }
+        if k.shortcut {
+            self.reset();
+            return Decision::Pass;
+        }
+        match k.key {
+            Key::Backspace if self.blind => {
+                self.track(k.key);
+                Decision::Pass
+            }
+            Key::Text(c) if self.blind && c.is_ascii_alphanumeric() => {
+                self.track(k.key);
+                Decision::Pass
+            }
+            Key::Backspace => {
+                let e = self.composer.backspace();
+                self.decide(e, k.key, false, p)
+            }
+            Key::Text(c) if c.is_ascii_alphanumeric() => {
+                let e = self.composer.letter(c);
+                self.decide(e, k.key, false, p)
+            }
+            Key::Text(' ') => self.word_end(' ', k.key, p),
+            Key::Return => self.word_end('\n', k.key, p),
+            Key::Tab => self.word_end('\t', k.key, p),
+            Key::Text(c) if c.is_ascii_punctuation() => self.word_end(separator(c), k.key, p),
+            _ => {
+                self.reset();
+                Decision::Pass
+            }
+        }
+    }
+
+    /// flagsChanged. Ctrl+Shift pressed and released alone toggles; two clean
+    /// Shift taps within DOUBLE_TAP_MS flip the current or last word.
+    pub fn on_flags(&mut self, m: Mods, time_ms: u64, app: i64, secure: bool) -> ModEvent {
+        self.on_flags_with(m, time_ms, app, secure, &mut NoProbe)
+    }
+
+    pub fn on_flags_with(&mut self, m: Mods, time_ms: u64, app: i64, secure: bool, p: &mut dyn FieldProbe) -> ModEvent {
+        let old = self.mods;
+        self.mods = m;
+        if (m.other && !old.other) || m.caps != old.caps {
+            if self.ctrl_down || self.shift_down {
+                self.combo_dirty = true;
+                self.combo_armed = false;
+            }
+            self.shift_tap_clean = false;
+            self.last_shift_tap = None;
+        }
+        let mut ev = ModEvent::Nothing;
+        if m.shift != old.shift {
+            ev = self.modifier(false, m.shift, m, time_ms, app, secure, p);
+        }
+        if m.ctrl != old.ctrl {
+            let e = self.modifier(true, m.ctrl, m, time_ms, app, secure, p);
+            if e != ModEvent::Nothing {
+                ev = e;
+            }
+        }
+        ev
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn modifier(
+        &mut self,
+        is_ctrl: bool,
+        down: bool,
+        m: Mods,
+        time: u64,
+        app: i64,
+        secure: bool,
+        p: &mut dyn FieldProbe,
+    ) -> ModEvent {
+        let is_shift = !is_ctrl;
+        if m.other {
+            self.combo_dirty = true;
+            self.combo_armed = false;
+            self.shift_tap_clean = false;
+            self.last_shift_tap = None;
+        }
+        if down {
+            let was_shift = self.shift_down;
+            if is_ctrl {
+                self.ctrl_down = true;
+                self.shift_down = m.shift;
+            } else {
+                self.shift_down = true;
+                self.ctrl_down = m.ctrl;
+            }
+            if self.ctrl_down && self.shift_down && !self.combo_dirty {
+                self.combo_armed = true;
+            }
+            if is_shift && !was_shift {
+                self.shift_tap_clean = !self.ctrl_down && !m.other;
+            }
+            if is_ctrl {
+                self.shift_tap_clean = false;
+            }
+            return ModEvent::Nothing;
+        }
+        let mut ev = ModEvent::Nothing;
+        if self.combo_armed && !self.combo_dirty {
+            self.combo_armed = false;
+            self.combo_dirty = true;
+            self.reset();
+            self.enabled = !self.enabled;
+            ev = ModEvent::Toggled(self.enabled);
+        }
+        if is_shift && self.shift_tap_clean {
+            self.shift_tap_clean = false;
+            match self.last_shift_tap {
+                Some(t) if time.saturating_sub(t) <= DOUBLE_TAP_MS => {
+                    self.last_shift_tap = None;
+                    if self.enabled && self.flip_key_enabled {
+                        if app != self.last_app {
+                            self.reset();
+                            self.last_app = app;
+                        }
+                        if secure {
+                            self.reset();
+                        } else if let Some(e) = self.composer.flip() {
+                            match self.edit_with(&e, None, p) {
+                                Some(outs) => ev = ModEvent::Edit(outs),
+                                None => self.reset(),
+                            }
+                        }
+                    }
+                }
+                _ => self.last_shift_tap = Some(time),
+            }
+        }
+        if is_ctrl {
+            self.ctrl_down = false;
+        } else {
+            self.shift_down = false;
+        }
+        if !self.ctrl_down && !self.shift_down {
+            self.combo_armed = false;
+            self.combo_dirty = false;
+        }
+        ev
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dry run: a text box model that applies decisions the way an app would.
+
+#[derive(Default)]
+pub struct Sim {
+    pub text: Vec<char>,
+    pub posted: usize,
+    pub swallowed: usize,
+    /// Like `<input maxlength>`: characters past it are dropped.
+    pub max: Option<usize>,
+}
+
+impl Sim {
+    fn push(&mut self, c: char) {
+        if self.max.is_none_or(|m| self.text.len() < m) {
+            self.text.push(c);
+        }
+    }
+
+    fn native(&mut self, key: Key) {
+        match key {
+            Key::Text(c) => self.push(c),
+            Key::Backspace => {
+                self.text.pop();
+            }
+            Key::Return => self.push('\n'),
+            Key::Tab => self.push('\t'),
+            Key::Other => {}
+        }
+    }
+
+    pub fn apply_outs(&mut self, key: Key, outs: &[Out]) {
+        for o in outs {
+            self.posted += 1;
+            match *o {
+                Out::Backspace => {
+                    self.text.pop();
+                }
+                Out::Char(c) => self.push(c),
+                Out::Replay => self.native(key),
+            }
+        }
+    }
+
+    pub fn apply(&mut self, key: Key, d: &Decision) {
+        match d {
+            Decision::Pass => self.native(key),
+            Decision::Swallow(outs) => {
+                self.swallowed += 1;
+                self.apply_outs(key, outs);
+            }
+        }
+    }
+
+    pub fn string(&self) -> String {
+        self.text.iter().collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Type(Key),
+    Flip,
+    Toggle,
+    Click,
+    Nav,
+    Cmd(char),
+    /// An autorepeat key-down of the last key, dropped by the app (press-and-hold).
+    Repeat,
+    SwitchApp,
+    Secure(bool),
+}
+
+/// Plain characters are typed; `{bs}` `{enter}` `{tab}` `{flip}` `{toggle}`
+/// `{click}` `{left}` `{app}` `{secure}` `{/secure}` `{cmd+x}` `{rep}` are special.
+pub fn parse_script(s: &str) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '{' {
+            steps.push(Step::Type(match c {
+                '\n' => Key::Return,
+                '\t' => Key::Tab,
+                c => Key::Text(c),
+            }));
+            continue;
+        }
+        let mut name = String::new();
+        loop {
+            match chars.next() {
+                Some('}') => break,
+                Some(ch) => name.push(ch),
+                None => return Err(format!("unclosed {{{}", name)),
+            }
+        }
+        let step = match name.as_str() {
+            "" => Step::Type(Key::Text('{')),
+            "bs" => Step::Type(Key::Backspace),
+            "enter" => Step::Type(Key::Return),
+            "tab" => Step::Type(Key::Tab),
+            "flip" => Step::Flip,
+            "toggle" => Step::Toggle,
+            "click" => Step::Click,
+            "left" | "right" | "up" | "down" | "esc" => Step::Nav,
+            "app" => Step::SwitchApp,
+            "rep" => Step::Repeat,
+            "secure" => Step::Secure(true),
+            "/secure" => Step::Secure(false),
+            n if n.starts_with("cmd+") && n.chars().count() == 5 => {
+                Step::Cmd(n.chars().nth(4).unwrap_or('a'))
+            }
+            n => return Err(format!("unknown key {{{}}}", n)),
+        };
+        steps.push(step);
+    }
+    Ok(steps)
+}
+
+/// Runs a script through Hook exactly as the tap would, with modifier events
+/// for Shift (capitals, flip) and Ctrl+Shift (toggle).
+pub fn run_script(hook: &mut Hook, steps: &[Step], trace: bool) -> Sim {
+    let mut sim = Sim::default();
+    let mut t: u64 = 1_000;
+    let mut app: i64 = 100;
+    let mut secure = false;
+    let flags = |hook: &mut Hook, sim: &mut Sim, m: Mods, t: u64, app: i64, secure: bool| {
+        if let ModEvent::Edit(outs) = hook.on_flags(m, t, app, secure) {
+            sim.apply_outs(Key::Other, &outs);
+        }
+    };
+    for step in steps {
+        t += 120;
+        let before = sim.string();
+        match *step {
+            Step::Type(key) => {
+                let upper = matches!(key, Key::Text(c) if c.is_ascii_uppercase());
+                if upper {
+                    flags(hook, &mut sim, Mods { shift: true, ..Mods::default() }, t, app, secure);
+                }
+                let d = hook.handle_key(KeyIn { key, shortcut: false, app, secure });
+                if trace {
+                    eprintln!("  {:?} -> {:?}", key, d);
+                }
+                sim.apply(key, &d);
+                if upper {
+                    flags(hook, &mut sim, Mods::default(), t + 30, app, secure);
+                }
+            }
+            Step::Flip => {
+                let shift = Mods { shift: true, ..Mods::default() };
+                flags(hook, &mut sim, shift, t, app, secure);
+                flags(hook, &mut sim, Mods::default(), t + 60, app, secure);
+                flags(hook, &mut sim, shift, t + 120, app, secure);
+                flags(hook, &mut sim, Mods::default(), t + 180, app, secure);
+                t += 180;
+            }
+            Step::Toggle => {
+                let ctrl = Mods { ctrl: true, ..Mods::default() };
+                let both = Mods { ctrl: true, shift: true, ..Mods::default() };
+                flags(hook, &mut sim, ctrl, t, app, secure);
+                flags(hook, &mut sim, both, t + 40, app, secure);
+                flags(hook, &mut sim, ctrl, t + 80, app, secure);
+                flags(hook, &mut sim, Mods::default(), t + 120, app, secure);
+                t += 120;
+                if trace {
+                    eprintln!("  toggle -> enabled={}", hook.enabled);
+                }
+            }
+            Step::Click => hook.on_mouse_down(),
+            Step::Nav => {
+                let d = hook.handle_key(KeyIn { key: Key::Other, shortcut: false, app, secure });
+                sim.apply(Key::Other, &d);
+            }
+            Step::Cmd(c) => {
+                let cmd = Mods { other: true, ..Mods::default() };
+                flags(hook, &mut sim, cmd, t, app, secure);
+                let d = hook.handle_key(KeyIn { key: Key::Text(c), shortcut: true, app, secure });
+                if d != Decision::Pass {
+                    sim.apply(Key::Other, &d);
+                }
+                flags(hook, &mut sim, Mods::default(), t + 40, app, secure);
+            }
+            Step::Repeat => hook.on_autorepeat(),
+            Step::SwitchApp => app += 1,
+            Step::Secure(on) => secure = on,
+        }
+        if trace && !matches!(step, Step::Type(_)) {
+            eprintln!("  {:?}: {:?} -> {:?}", step, before, sim.string());
+        }
+    }
+    sim
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn model() -> Arc<LangModel> {
+        static M: OnceLock<Arc<LangModel>> = OnceLock::new();
+        M.get_or_init(|| Arc::new(LangModel::from_resource().expect("embedded tables")))
+            .clone()
+    }
+
+    fn run(method: InputMethod, keys: &str) -> String {
+        let mut h = Hook::new(method, Some(model()));
+        let steps = parse_script(keys).unwrap();
+        run_script(&mut h, &steps, false).string()
+    }
+
+    fn telex(keys: &str) -> String {
+        run(InputMethod::Telex, keys)
+    }
+
+    #[test]
+    fn edit_outs_with_and_without_filler() {
+        let mut h = Hook::new(InputMethod::Telex, None);
+        let ed = Edit { backspaces: 2, text: "ế".to_string() };
+        assert_eq!(
+            h.edit_outs(&ed),
+            vec![Out::Char(FILLER), Out::Backspace, Out::Backspace, Out::Backspace, Out::Char('ế')]
+        );
+        h.filler = false;
+        assert_eq!(h.edit_outs(&ed), vec![Out::Backspace, Out::Backspace, Out::Char('ế')]);
+        // No backspaces: no filler either.
+        h.filler = true;
+        let add = Edit { backspaces: 0, text: "a".to_string() };
+        assert_eq!(h.edit_outs(&add), vec![Out::Char('a')]);
+    }
+
+    /// A field that answers from the simulated text box, like ax.rs does
+    /// from the real one.
+    struct SimField<'a> {
+        text: &'a [char],
+        autocomplete: Option<bool>,
+        lie: bool,
+        asked: usize,
+    }
+
+    impl FieldProbe for SimField<'_> {
+        fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+            self.asked += 1;
+            let before = if self.lie { "zzz".to_string() } else { self.text.iter().collect() };
+            Field { before: Some(before), autocomplete: self.autocomplete, replace: false, password: false }
+        }
+    }
+
+    /// Types lowercase keys into a Sim with an optional maxlength, asking the
+    /// hook with a probe (or NoProbe). Returns the text and the fillers posted.
+    fn type_field(keys: &str, max: Option<usize>, probe: Option<Option<bool>>, lie_first: bool) -> (String, usize) {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut sim = Sim { max, ..Sim::default() };
+        let mut fillers = 0;
+        let mut lie = lie_first;
+        for step in parse_script(keys).unwrap() {
+            let Step::Type(key) = step else { panic!("keys only") };
+            let k = KeyIn { key, shortcut: false, app: 1, secure: false };
+            let d = match probe {
+                None => h.handle_key(k),
+                Some(autocomplete) => {
+                    let mut p = SimField { text: &sim.text, autocomplete, lie, asked: 0 };
+                    let d = h.handle_key_with(k, &mut p);
+                    if p.asked > 0 {
+                        lie = false;
+                    }
+                    d
+                }
+            };
+            if let Decision::Swallow(outs) = &d {
+                fillers += outs.iter().filter(|o| **o == Out::Char(FILLER)).count();
+            }
+            sim.apply(key, &d);
+        }
+        (sim.string(), fillers)
+    }
+
+    #[test]
+    fn field_check_compares_the_tail() {
+        let t = |s: &str| s.chars().collect::<Vec<char>>();
+        assert!(field_agrees(&t("tie"), "abc tie"));
+        assert!(field_agrees(&t(""), ""));
+        assert!(field_agrees(&t(""), "anything"));
+        assert!(!field_agrees(&t("tie"), "abcdefgh t"));
+        assert!(!field_agrees(&t("tie"), "ie")); // shorter than the tail
+        // Changes apps make on their own are tolerated.
+        assert!(field_agrees(&t("tiếng vie"), "Tiếng vie")); // auto-capital
+        assert!(field_agrees(&t("there's"), "there\u{2019}s")); // smart quote
+        assert!(field_agrees(&t("a b"), "a\u{A0}b")); // NBSP
+        assert!(!field_agrees(&t("tiê"), "tie")); // a lost edit is not tolerated
+        assert_eq!(check_len(10, 1), 4);
+        assert_eq!(check_len(2, 1), 2);
+        assert_eq!(check_len(0, 3), 0);
+    }
+
+    #[test]
+    fn filler_only_for_autocomplete_or_unknown_fields() {
+        let f = |a| Field { before: None, autocomplete: a, replace: false, password: false };
+        assert!(use_filler(true, &f(None)));
+        assert!(use_filler(true, &f(Some(true))));
+        assert!(!use_filler(true, &f(Some(false))));
+        assert!(!use_filler(false, &f(Some(true))));
+        // Through the hook: a plain field gets no filler, an address bar does.
+        let keys = "tieengs vieejt ";
+        assert_eq!(type_field(keys, None, Some(Some(false)), false), ("tiếng việt ".to_string(), 0));
+        let (text, fillers) = type_field(keys, None, Some(Some(true)), false);
+        assert_eq!(text, "tiếng việt ");
+        assert!(fillers > 0);
+        let (_, unknown) = type_field(keys, None, Some(None), false);
+        assert_eq!(unknown, fillers);
+    }
+
+    /// A Safari web field as ax.rs reports it on the Replace path: the text
+    /// before the caret, replace set, and (here) an autocomplete selection.
+    struct SafariField<'a> {
+        text: &'a [char],
+        /// (want, backspaces of the edit) for each call.
+        asked: Vec<usize>,
+    }
+
+    impl FieldProbe for SafariField<'_> {
+        fn field(&mut self, _app: i64, want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+            self.asked.push(want);
+            Field { before: Some(self.text.iter().collect()), autocomplete: Some(true), replace: true, password: false }
+        }
+    }
+
+    fn type_safari(keys: &str, max: Option<usize>) -> (String, usize, Vec<(usize, usize)>) {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut sim = Sim { max, ..Sim::default() };
+        let mut fillers = 0;
+        let mut asked = Vec::new();
+        for step in parse_script(keys).unwrap() {
+            let Step::Type(key) = step else { panic!("keys only") };
+            let k = KeyIn { key, shortcut: false, app: 1, secure: false };
+            let mut p = SafariField { text: &sim.text, asked: Vec::new() };
+            let d = h.handle_key_with(k, &mut p);
+            let wants = p.asked;
+            if let Decision::Swallow(outs) = &d {
+                fillers += outs.iter().filter(|o| **o == Out::Char(FILLER)).count();
+                let bs = outs.iter().filter(|o| **o == Out::Backspace).count();
+                asked.extend(wants.iter().map(|&w| (w, bs)));
+            }
+            sim.apply(key, &d);
+        }
+        (sim.string(), fillers, asked)
+    }
+
+    #[test]
+    fn safari_replace_path_gets_no_filler() {
+        // Even where the field says autocomplete: the selection covers it.
+        let f = |ac| Field { before: None, autocomplete: ac, replace: true, password: false };
+        assert!(!use_filler(true, &f(Some(true))));
+        assert!(!use_filler(true, &f(None)));
+        let (text, fillers, asked) = type_safari("tieengs vieejt ", None);
+        assert_eq!(text, "tiếng việt ");
+        assert_eq!(fillers, 0);
+        // One probe per edit, reading at least the characters it deletes
+        // (the tap selects exactly those from the same read).
+        assert!(!asked.is_empty());
+        for (want, bs) in asked {
+            assert!(want >= bs, "want {} < backspaces {}", want, bs);
+        }
+    }
+
+    #[test]
+    fn safari_replace_path_keeps_the_field_check() {
+        // A full maxlength Safari field: the check still drops the edit.
+        assert_eq!(type_safari("abcdefgh tieengs", Some(10)).0, "abcdefgh t");
+        assert_eq!(type_safari("abcdefghitieengs", Some(10)).0, "abcdefghit");
+        assert_eq!(type_safari("ab tieengs", Some(10)).0, "ab tiếng");
+    }
+
+    #[test]
+    fn full_maxlength_field_keeps_its_text() {
+        let full = |keys| type_field(keys, Some(10), Some(Some(false)), false).0;
+        assert_eq!(full("abcdefgh tieengs"), "abcdefgh t");
+        assert_eq!(full("abcdefg tieengs"), "abcdefg ti");
+        assert_eq!(full("abcdefghitieengs"), "abcdefghit");
+        // Room left: edits still work, and a full field after a finished word.
+        assert_eq!(full("ab tieengs"), "ab tiếng");
+        assert_eq!(full("tieengs vieejt "), "tiếng việt"); // the space does not fit
+        // Without the check the field loses real characters (phase 2 bug B).
+        let old = type_field("abcdefgh tieengs", Some(10), None, false).0;
+        assert_ne!(old, "abcdefgh t");
+    }
+
+    #[test]
+    fn disagreeing_field_leaves_the_word_alone() {
+        // The first check fails: that word is typed as keys, the next is Vietnamese.
+        let (text, _) = type_field("tieengs vieejt ", None, Some(Some(false)), true);
+        assert_eq!(text, "tieengs việt ");
+        // Backspace inside the abandoned word still works natively.
+        let (text, _) = type_field("tieeng{bs}s vieejt ", None, Some(Some(false)), true);
+        assert_eq!(text, "tieens việt ");
+    }
+
+    /// A password field as ax.rs reports it (secure text field, or a
+    /// terminal password prompt): the text before the caret is unknown.
+    struct PasswordField {
+        password: bool,
+        asked: Vec<usize>,
+    }
+
+    impl FieldProbe for PasswordField {
+        fn field(&mut self, _app: i64, want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+            self.asked.push(want);
+            Field { password: self.password, ..Field::default() }
+        }
+    }
+
+    fn type_password(keys: &str, check: bool, password: bool) -> (String, u32, Vec<usize>) {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.password_check = check;
+        let mut sim = Sim::default();
+        let mut p = PasswordField { password, asked: Vec::new() };
+        for step in parse_script(keys).unwrap() {
+            let d = match step {
+                Step::Type(key) => {
+                    let d = h.handle_key_with(KeyIn { key, shortcut: false, app: 1, secure: false }, &mut p);
+                    sim.apply(key, &d);
+                    continue;
+                }
+                Step::Flip => h.on_flags_with(Mods { shift: true, ..Mods::default() }, 0, 1, false, &mut p),
+                _ => panic!("keys and flips only"),
+            };
+            assert_eq!(d, ModEvent::Nothing);
+            let d = h.on_flags_with(Mods::default(), 10, 1, false, &mut p);
+            let d2 = h.on_flags_with(Mods { shift: true, ..Mods::default() }, 20, 1, false, &mut p);
+            let d3 = h.on_flags_with(Mods::default(), 30, 1, false, &mut p);
+            for e in [d, d2, d3] {
+                if let ModEvent::Edit(outs) = e {
+                    sim.apply_outs(Key::Other, &outs);
+                }
+            }
+        }
+        (sim.string(), h.passwords, p.asked)
+    }
+
+    #[test]
+    fn password_fields_get_the_keys_as_typed() {
+        // Every edit, with or without backspaces (w -> ư has none), shortcut
+        // expansions at the word end and the double-Shift flip: all dropped.
+        let keys = "tieengs w ko dc aa{flip} 123 ";
+        let (text, dropped, asked) = type_password(keys, true, true);
+        assert_eq!(text, "tieengs w ko dc aa 123 ");
+        assert!(dropped >= 5, "dropped {}", dropped);
+        assert!(asked.contains(&0), "edits without backspaces ask too: {:?}", asked);
+        // A normal field: Vietnamese as usual, and the check costs nothing extra.
+        let (text, dropped, _) = type_password(keys, true, false);
+        assert_eq!(text, telex(keys));
+        assert_eq!(dropped, 0);
+        // PasswordCheck off: the field's answer is ignored, and edits
+        // without backspaces do not ask at all.
+        let (text, dropped, asked) = type_password("tieengs w ", false, true);
+        assert_eq!(text, telex("tieengs w "));
+        assert_eq!(dropped, 0);
+        assert!(!asked.contains(&0));
+    }
+
+    #[test]
+    fn probe_matches_dry_run_for_phase2_cases() {
+        for keys in ["tieengs vieejt ", "hello world ", "Vieejt Nam laf nuwowcs tooi ", "ko dc ", "hocj{bs}c ", "tieengs{bs}{bs}s "] {
+            if keys.chars().any(|c| c.is_ascii_uppercase()) {
+                continue; // type_field has no Shift
+            }
+            let want = telex(keys);
+            for ac in [Some(false), Some(true), None] {
+                assert_eq!(type_field(keys, None, Some(ac), false).0, want, "{:?} {:?}", keys, ac);
+            }
+        }
+    }
+
+    #[test]
+    fn sim_applies_filler_backspaces_and_replay() {
+        let mut sim = Sim { text: "tie".chars().collect(), ..Sim::default() };
+        let outs = vec![Out::Char(FILLER), Out::Backspace, Out::Backspace, Out::Char('ê'), Out::Replay];
+        sim.apply(Key::Text(' '), &Decision::Swallow(outs));
+        assert_eq!(sim.string(), "tiê ");
+        assert_eq!(sim.posted, 5);
+        assert_eq!(sim.swallowed, 1);
+    }
+
+    #[test]
+    fn classify_is_by_text_not_keycode() {
+        let u = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(classify(0, &u("a")), Key::Text('a'));
+        // Same physical key, AZERTY gives 'q': we follow the text.
+        assert_eq!(classify(0, &u("q")), Key::Text('q'));
+        assert_eq!(classify(51, &[]), Key::Backspace);
+        assert_eq!(classify(36, &u("\r")), Key::Return);
+        assert_eq!(classify(76, &[3]), Key::Return);
+        assert_eq!(classify(48, &u("\t")), Key::Tab);
+        assert_eq!(classify(123, &[0xF702]), Key::Other); // left arrow
+        assert_eq!(classify(53, &[0x1B]), Key::Other); // escape
+        assert_eq!(classify(14, &[]), Key::Other); // dead key
+        assert_eq!(classify(14, &u("é")), Key::Text('é'));
+    }
+
+    #[test]
+    fn telex_words_and_english_words() {
+        assert_eq!(telex("tieengs vieejt "), "tiếng việt ");
+        assert_eq!(telex("hello world "), "hello world ");
+        assert_eq!(telex("I want to hats "), "I want to hats ");
+        assert_eq!(telex("Vieejt Nam "), "Việt Nam ");
+    }
+
+    #[test]
+    fn vni_words() {
+        assert_eq!(run(InputMethod::Vni, "tie61ng vie65t "), "tiếng việt ");
+    }
+
+    #[test]
+    fn letter_edits_are_swallowed_and_word_end_replays_key() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let k = |key| KeyIn { key, shortcut: false, app: 1, secure: false };
+        assert_eq!(h.handle_key(k(Key::Text('a'))), Decision::Pass);
+        match h.handle_key(k(Key::Text('a'))) {
+            Decision::Swallow(outs) => {
+                assert_eq!(outs.first(), Some(&Out::Char(FILLER)));
+                assert_eq!(outs.last(), Some(&Out::Char('â')));
+                assert!(!outs.contains(&Out::Replay));
+            }
+            d => panic!("expected swallow, got {:?}", d),
+        }
+        if let Decision::Swallow(outs) = h.handle_key(k(Key::Text(' '))) {
+            assert_eq!(outs.last(), Some(&Out::Replay));
+        }
+    }
+
+    #[test]
+    fn resets_on_click_nav_cmd_and_app_switch() {
+        // Without a reset, "ee" after "ti" makes "tiê"; after one, the second
+        // "e" still doubles but the tone key "s" cannot reach back into "ti".
+        assert_eq!(telex("tieeng{click}s "), "tiêngs ");
+        assert_eq!(telex("tieeng{left}s "), "tiêngs ");
+        assert_eq!(telex("tieeng{app}s "), "tiêngs ");
+        assert_eq!(telex("tieeng{cmd+s}s "), "tiêngs ");
+        assert_eq!(telex("tieengs "), "tiếng ");
+    }
+
+    #[test]
+    fn autorepeat_forgets_the_word_and_passes() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let k = |key| KeyIn { key, shortcut: false, app: 1, secure: false };
+        assert_eq!(h.handle_key(k(Key::Text('a'))), Decision::Pass);
+        h.on_autorepeat();
+        // Without the reset this second "a" would make "â".
+        assert_eq!(h.handle_key(k(Key::Text('a'))), Decision::Pass);
+        assert_eq!(h.handle_key(k(Key::Text(' '))), Decision::Pass);
+    }
+
+    #[test]
+    fn held_key_gives_the_same_text_as_without_vietype() {
+        // Phase 2: holding "a" about 1 s (1 + 10 key-downs) then space gave
+        // "aaa " in TextEdit; with press-and-hold the app drops the repeats.
+        let hold = format!("a{} ", "{rep}".repeat(10));
+        assert_eq!(telex(&hold), "a ");
+        assert_eq!(run(InputMethod::Vni, &hold), "a ");
+        // The word is forgotten, so later keys cannot reach back into it.
+        assert_eq!(telex("tiee{rep}ngs "), telex("tiee{click}ngs "));
+        assert_eq!(telex("tieengs {rep}vieejt "), "tiếng việt ");
+    }
+
+    #[test]
+    fn autorepeat_while_ctrl_shift_held_is_not_a_toggle() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let both = Mods { ctrl: true, shift: true, ..Mods::default() };
+        assert_eq!(h.on_flags(ctrl, 0, 1, false), ModEvent::Nothing);
+        assert_eq!(h.on_flags(both, 40, 1, false), ModEvent::Nothing);
+        h.on_autorepeat();
+        assert_eq!(h.on_flags(ctrl, 80, 1, false), ModEvent::Nothing);
+        assert_eq!(h.on_flags(Mods::default(), 120, 1, false), ModEvent::Nothing);
+        assert!(h.enabled);
+    }
+
+    #[test]
+    fn secure_input_passes_everything_through() {
+        assert_eq!(telex("{secure}tieengs vieejt {/secure}"), "tieengs vieejt ");
+        assert_eq!(telex("{secure}tieengs {/secure}vieejt "), "tieengs việt ");
+    }
+
+    #[test]
+    fn toggle_and_flip() {
+        assert_eq!(telex("{toggle}tieengs {toggle}tieengs "), "tieengs tiếng ");
+        // Flip the word being typed back to its keys, and the last word too.
+        assert_eq!(telex("tieengs{flip}"), "tieengs");
+        assert_eq!(telex("tieengs {flip}"), "tieengs ");
+        assert_eq!(telex("tieengs {flip}{flip}"), "tiếng ");
+        // Capitals press Shift but must not count as a double tap.
+        assert_eq!(telex("Tieengs VIEEJT "), "Tiếng VIỆT ");
+    }
+
+    // The core's own test driver (rust/tests/vietype_tests.rs::type_keys):
+    // applies each Edit directly to a char buffer.
+    fn core_type_keys(c: &mut Composer, keys: &str) -> String {
+        fn apply(text: &mut Vec<char>, e: Option<Edit>) {
+            if let Some(ed) = e {
+                let n = text.len().saturating_sub(ed.backspaces);
+                text.truncate(n);
+                text.extend(ed.text.chars());
+            }
+        }
+        let mut text: Vec<char> = Vec::new();
+        for k in keys.chars() {
+            if matches!(k, ' ' | '\n' | '.' | '\'' | ',' | '?' | '-') {
+                let sep = match k {
+                    ',' | '?' => '.',
+                    '-' => '#',
+                    k => k,
+                };
+                let e = c.word_end(sep);
+                apply(&mut text, e);
+                text.push(k);
+            } else if k == '<' {
+                let e = c.backspace();
+                if e.is_some() {
+                    apply(&mut text, e);
+                } else {
+                    text.pop();
+                }
+            } else {
+                let e = c.letter(k);
+                if e.is_some() {
+                    apply(&mut text, e);
+                } else {
+                    text.push(k);
+                }
+            }
+        }
+        text.into_iter().collect()
+    }
+
+    #[test]
+    fn hook_path_matches_core_driver() {
+        let cases = [
+            "tieengs vieejt ",
+            "hello world ",
+            "hair ",
+            "list ",
+            "I want to hast ",
+            "I want to hats ",
+            "Vieejt Nam laf nuwowcs tooi ",
+            "ko dc, vn. ",
+            "the approach is good. ",
+            "em cos 2dduwas ",
+            "zoo ",
+            "there's ",
+            "hocj<c ",
+            "tieengs<<s ",
+            "well-known ",
+            "nguowif dduwowcj ",
+        ];
+        for method in [InputMethod::Telex, InputMethod::Vni] {
+            for filler in [true, false] {
+                for keys in cases {
+                    let mut c = Composer::new();
+                    c.method = method;
+                    c.shortcuts = Some(features::default_shortcuts());
+                    c.model = Some(model());
+                    let want = core_type_keys(&mut c, keys);
+                    let mut h = Hook::new(method, Some(model()));
+                    h.filler = filler;
+                    let script = keys.replace('<', "{bs}");
+                    let got = run_script(&mut h, &parse_script(&script).unwrap(), false).string();
+                    assert_eq!(got, want, "{:?} filler={} keys={:?}", method, filler, keys);
+                }
+            }
+        }
+    }
+}

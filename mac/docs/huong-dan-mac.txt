@@ -1,0 +1,273 @@
+vietype 0.8.0 cho macOS: gõ tiếng Việt bằng Telex hoặc VNI
+
+Cài đặt
+1. Chỉ tải vietype từ trang chính thức: github.com/tuanopoly/vietype/releases. Chọn file
+   vietype-mac-v0.8.0.zip.
+   Nếu một người quen gửi file cho bạn, hãy làm mục "Kiểm tra file" trước khi mở.
+2. Mở thư mục Downloads (Tải về) và bấm đúp vào file zip. macOS giải nén ra vietype.app
+   ngay bên cạnh.
+3. Kéo vietype.app vào thư mục Applications (Ứng dụng) trong Finder. Đừng mở thẳng từ
+   Downloads: macOS cấp quyền cho ứng dụng theo đúng chỗ nó nằm, và quyền sẽ hỏng nếu sau
+   này bạn dời nó đi.
+4. Mở Applications và bấm đúp vào vietype. Lần đầu, macOS hỏi bạn có muốn mở một ứng dụng
+   tải từ Internet không. Bấm "Open" (Mở).
+   Nếu macOS báo không mở được vì không kiểm tra được ứng dụng, đừng mở. File đó không phải
+   bản chính thức, hoặc đã bị sửa. Hãy tải lại từ trang ở bước 1.
+5. Biểu tượng VI hiện trên thanh menu, góc trên bên phải màn hình, gần đồng hồ. Đó là chữ
+   VI trong một ô vuông tô đậm khi đang gõ tiếng Việt, chữ EN trong ô vuông viền mỏng khi
+   tắt. vietype không có biểu tượng ở Dock.
+
+vietype chạy trên macOS 13 (Ventura) trở lên, trên cả máy Mac dùng chip Apple và chip
+Intel. Bản này mới được thử trên macOS 27. vietype gõ được khi máy không có mạng.
+
+Kiểm tra file
+Mã SHA-256 của file zip trong từng bản nằm trên trang github.com/tuanopoly/vietype/releases,
+ở phần mô tả của bản đó.
+Mở Terminal (trong Applications > Utilities), gõ lệnh sau rồi bấm Return:
+   shasum -a 256 ~/Downloads/vietype-mac-v0.8.0.zip
+Nếu dãy chữ số hiện ra khác mã trên trang, dù chỉ một ký tự, đừng mở file.
+Nếu một người quen gửi file cho bạn, hãy so với mã trên trang đó, hoặc nhờ họ nhắn mã trong
+một tin nhắn riêng hay đọc qua điện thoại.
+
+Cấp quyền Trợ năng (Accessibility)
+vietype cần quyền Trợ năng để thấy phím bạn gõ và sửa chữ trong ứng dụng khác. Chỉ cần
+quyền này, không cần quyền nào khác. Chưa có quyền thì vietype chưa gõ được: biểu tượng
+trên thanh menu có thêm một hình tam giác cảnh báo, và menu có dòng "vietype chưa có quyền
+Trợ năng, chưa gõ được. Bấm để xem cách bật".
+
+Lần đầu mở, vietype hiện cửa sổ "vietype cần quyền Trợ năng để gõ", có hai nút "Mở Cài đặt
+(Open Settings)" và "Để sau (Later)". Làm như sau:
+1. Bấm "Mở Cài đặt". vietype mở System Settings (Cài đặt hệ thống) ở trang Privacy &
+   Security (Quyền riêng tư & Bảo mật) > Accessibility (Trợ năng).
+2. macOS có thể hiện câu hỏi riêng của nó, nói vietype muốn điều khiển máy bằng tính năng
+   trợ năng. Bấm "Open System Settings" (Mở Cài đặt hệ thống). Đừng bấm "Deny" (Từ chối).
+3. Bật công tắc cạnh vietype. Nếu vietype chưa có trong danh sách, bấm dấu +, chọn
+   vietype trong Applications rồi bấm Open (Mở).
+4. macOS có thể hỏi mật khẩu máy hoặc Touch ID. Đó là mật khẩu đăng nhập máy Mac, không
+   phải mật khẩu nào của vietype.
+Không cần mở lại vietype. Trong vòng vài giây, cửa sổ hướng dẫn báo "Xong. vietype đã gõ
+được." rồi tự đóng, hình tam giác cảnh báo biến mất và bạn gõ được.
+Nếu bấm "Để sau", bạn mở lại cửa sổ này bằng dòng "vietype chưa có quyền Trợ năng" trong
+menu.
+
+Bật và tắt
+- Bấm Control+Shift rồi thả ra: đổi giữa tiếng Việt (VI) và tiếng Anh (EN). Phím
+  Control là phím ghi "control" ở góc dưới bên trái bàn phím Mac.
+- Hoặc bấm vào chữ VI hay EN trên thanh menu và chọn "Bật tiếng Việt (Control+Shift)".
+- Menu này cũng là nơi chọn Telex hay VNI, kiểu đặt dấu ("Đặt dấu kiểu mới (oà, uý)"),
+  bật hoặc tắt từng tính năng, sửa bảng gõ tắt, khởi động cùng macOS, xem "Giới thiệu",
+  hoặc "Thoát".
+- Dòng đầu menu chỉ hiện khi cần bạn làm gì đó: khi vietype chưa có quyền Trợ năng, khi
+  một ứng dụng đang khóa bàn phím (xem mục "Khi có trục trặc"), hoặc khi có bản vietype mới.
+
+Trước khi dùng
+- Tắt bộ gõ khác (GoTiengViet, EVKey, OpenKey) nếu đang chạy, nếu không
+  chữ sẽ bị thêm dấu hai lần.
+- Không dùng bàn phím tiếng Việt có sẵn của macOS cùng lúc. Bấm vào biểu tượng bàn phím
+  trên thanh menu (nếu có) và chọn ABC hoặc U.S. vietype đã được thử với ABC.
+
+Tính năng
+- Tự nhận tiếng Anh và tiếng Việt (bật sẵn): bạn cứ gõ lẫn tiếng Anh và tiếng Việt, không
+  cần bấm Control+Shift. Khi gõ xong một chữ (bấm dấu cách, Return, Tab hoặc dấu câu),
+  vietype xem chữ đó thường gặp trong tiếng nào và các chữ xung quanh là tiếng gì, rồi giữ
+  bản tiếng Việt hoặc trả lại đúng phím bạn đã gõ. Ví dụ:
+    anh test thwr       ->  anh test thử
+    the best part of Teets  ->  the best part of Tết
+  Khi chữ đang gõ không thể là tiếng Việt, vietype trả lại phím ngay, không chờ dấu cách:
+  gõ tool thì thấy "tôl" đổi thành "tool" ngay khi bấm l. Chữ viết tắt như "đc", "đt"
+  được giữ nguyên.
+  vietype hiểu cả kiểu viết khi nhắn tin:
+    zaayj -> zậy    dzoo -> dzô    qas -> qá        (z, dz, q ở đầu chữ)
+    gdd -> gđ       10dd -> 10đ                     (đ trong chữ viết tắt)
+    owiii -> ơiii   lawsmmm -> lắmmm                (chữ kéo dài)
+    khoks -> khók   cugx -> cũg    minkf -> mìnk    (k, g, nk, h ở cuối chữ)
+  Muốn tắt: bỏ chọn "Tự nhận tiếng Anh và tiếng Việt" trong menu.
+- Bấm Shift hai lần để đổi chữ vừa gõ (bật sẵn): nếu vietype đoán sai, bấm nhanh Shift
+  hai lần, không bấm phím nào khác. Chữ đang gõ, hoặc chữ vừa gõ xong ngay trước dấu cách,
+  đổi qua lại giữa bản tiếng Việt và đúng phím bạn đã gõ (hair <-> hải). Muốn tắt: bỏ chọn
+  "Bấm Shift hai lần để đổi chữ vừa gõ".
+- Nhớ bật/tắt theo từng ứng dụng (bật sẵn): vietype nhớ trạng thái bật hay tắt tiếng Việt
+  cho từng ứng dụng (ví dụ: Safari, Messages, Terminal) khi bạn đổi bằng Control+Shift
+  hoặc bằng menu. Khi bạn quay lại ứng dụng đó, vietype bật hoặc tắt như lần trước. Ứng
+  dụng chưa từng đổi sẽ giữ trạng thái hiện tại. Muốn tắt: bỏ chọn "Nhớ bật/tắt theo từng
+  ứng dụng". Cửa sổ của chính vietype (như "Sửa gõ tắt") không có trạng thái riêng: nó
+  dùng trạng thái của ứng dụng bạn vừa rời.
+- Gõ tắt (bật sẵn): tự đổi chữ viết tắt thành cụm từ khi bấm dấu cách, Return, Tab hoặc
+  một trong các dấu . , ; : ? ! (không phân biệt chữ hoa, chữ thường). Chữ viết tắt phải
+  đứng riêng: "vn" trong tuoitre.vn được giữ nguyên. Mặc định có sẵn:
+    ko -> không     dc -> được      vn -> Việt Nam
+    ng -> người     bn -> bạn       mn -> mọi người
+  Muốn thêm, sửa hoặc xóa: chọn "Sửa gõ tắt..." trong menu. Cửa sổ "Sửa gõ tắt" ghi mỗi
+  gõ tắt trên một dòng, chữ viết tắt bên trái dấu =, cụm từ bên phải:
+    ko = không
+    vn = Việt Nam
+  Sửa như sửa văn bản rồi bấm "Lưu" (hoặc Cmd+S). "Hủy" (hoặc Esc) bỏ các thay đổi.
+  "Khôi phục mặc định" đưa bảng về sáu gõ tắt có sẵn. Nếu một dòng sai, vietype chọn dòng
+  đó và nói lỗi ở dòng mấy. Khi con trỏ ở bên trái dấu =, vietype để nguyên phím bạn gõ,
+  nên bạn gõ được chữ viết tắt như "ddc". Bên phải dấu =, vietype gõ tiếng Việt như
+  thường. Bảng gõ tắt chứa được nhiều nhất 500 dòng. Muốn tắt gõ tắt: bỏ chọn "Gõ tắt"
+  trong menu. Khi gõ tắt đang tắt, cửa sổ "Sửa gõ tắt" cũng ghi như vậy ở dòng dưới cùng.
+
+Chuyển bảng gõ tắt từ máy Windows
+Bản Windows 0.7.0 không có nút xuất bảng gõ tắt. Bảng nằm trong Registry, và một lệnh của
+Windows chép được nó ra file:
+1. Trên máy Windows, mở Command Prompt và chạy:
+   reg export HKCU\Software\vietype\Shortcuts go-tat.reg
+   Lệnh này tạo file go-tat.reg trong thư mục đang mở, thường là C:\Users\<tên bạn>.
+2. Chép file đó sang máy Mac (qua email, USB hoặc AirDrop từ điện thoại).
+3. Trên máy Mac, chọn "Sửa gõ tắt..." trong menu, bấm "Nhập từ file…" và chọn go-tat.reg.
+4. Xem lại bảng rồi bấm "Lưu". Chưa bấm "Lưu" thì chưa có gì thay đổi. Chữ viết tắt đã
+   có trên Mac mà cũng có trong file thì lấy bản trong file. Chữ viết tắt mới được thêm
+   vào, các dòng khác giữ nguyên.
+"Nhập từ file…" cũng đọc được file văn bản ghi kiểu "ko = không" như trong cửa sổ.
+"Xuất ra file…" lưu bảng ra file .txt kiểu đó, hoặc ra file .reg nếu tên file kết thúc
+bằng .reg. Trên Windows, bấm đúp vào file .reg để đưa bảng vào lại Registry.
+
+Telex
+  s sắc   f huyền   r hỏi   x ngã   j nặng   z bỏ dấu
+  aa â    ee ê      oo ô    aw ă    ow ơ     uw hoặc w ư    dd đ
+  Ví dụ: tieengs vieetj  ->  tiếng việt
+         nguoiwf         ->  người
+
+VNI
+  1 sắc   2 huyền   3 hỏi   4 ngã   5 nặng   0 bỏ dấu
+  6 â ê ô   7 ơ ư   8 ă   9 đ
+  Ví dụ: tie6ng1 vie65t  ->  tiếng việt
+
+Gõ phím dấu hai lần thì dấu mất và chữ đó hiện ra: ass -> as, aaa -> aa.
+Có thể gõ dấu ở cuối chữ: tiesng -> tiếng sau khi gõ thêm e.
+
+Mật khẩu
+Trong ô mật khẩu, macOS giấu phím với mọi ứng dụng khác, kể cả vietype. Phím bạn gõ vào đó
+luôn đi nguyên: gõ "pass" thì ô nhận đúng "pass", kể cả khi đang bật tiếng Việt. Điều này
+đã được thử trong ô mật khẩu của Safari và Chrome.
+Có ứng dụng vẽ ô mật khẩu riêng mà không bật chế độ nhập bảo mật của macOS. Trước mỗi lần
+sửa chữ, vietype hỏi ô đang gõ có phải ô mật khẩu không. Nếu phải, nó để nguyên phím bạn
+gõ. Trong Terminal cũng vậy: khi dòng ngay trước con trỏ kết thúc bằng một câu hỏi mật
+khẩu, như "Password:" hay "Mật khẩu:" (lúc chạy sudo, ssh), vietype để nguyên phím cho đến
+khi bạn bấm Return.
+Nếu mật khẩu vừa gõ bị báo sai, hãy bấm Control+Shift để tắt tiếng Việt rồi gõ lại.
+
+Khởi động cùng macOS
+Chọn "Khởi động cùng macOS" trong menu để vietype tự mở mỗi khi bạn đăng nhập. Bỏ chọn để
+tắt. macOS có thể hiện một thông báo nói đã thêm một mục đăng nhập; việc đó là bình
+thường. Bạn cũng thấy vietype trong System Settings > General > Login Items, tức Cài đặt
+chung > Mục đăng nhập. Trên macOS mới hơn, mục này tên là Login Items & Extensions. Nếu
+bạn đã tắt vietype ở trang đó, vietype báo cho bạn và mở trang đó để bạn bật lại. Tính
+năng này chỉ chạy khi bạn mở vietype.app, như ở mục "Cài đặt".
+
+Kiểm tra bản mới
+- Nhiều nhất mỗi ngày một lần, vietype hỏi GitHub (api.github.com) số phiên bản mới nhất
+  của vietype. Tính năng này bật sẵn.
+- Câu hỏi giống hệt nhau ở mọi máy. Nó không kèm phím hay chữ bạn gõ, cài đặt, tên máy, mã
+  nhận dạng, và cũng không kèm số phiên bản bạn đang dùng. GitHub thấy địa chỉ IP của máy
+  bạn và giờ hỏi, như mọi trang web bạn mở. GitHub dùng thông tin đó theo chính sách quyền
+  riêng tư của họ ("GitHub General Privacy Statement" trên docs.github.com).
+- Lần đầu, vietype chỉ hiện một thông báo cho bạn biết việc này và chưa hỏi gì. Lần hỏi
+  đầu tiên diễn ra sớm nhất là một ngày sau, nên bạn kịp tắt trước khi có gì được gửi đi.
+- Chỉ bản có file cho Mac (vietype-mac-v...zip) mới được tính là bản mới.
+- Khi có bản mới, vietype hiện một cửa sổ "Có bản vietype mới: <số phiên bản>", một lần
+  cho mỗi bản, với hai nút "Để sau" và "Mở trang tải về". Bấm "Mở trang tải về" thì trình
+  duyệt mở trang của bản mới trên github.com/tuanopoly/vietype/releases. Sau đó, đầu menu
+  có dòng "Có bản vietype mới: <số phiên bản>. Bấm để tải về", và mục "Giới thiệu" cũng
+  ghi bản mới. vietype không tự tải và không tự cài gì. Để cài bản mới: chọn "Thoát" trong
+  menu, tải file zip mới, rồi làm lại bước 2 đến 4 của mục "Cài đặt" và chọn "Replace"
+  (Thay thế) khi macOS hỏi. Sau khi thay, nếu vietype không gõ được, làm theo mục "Sau khi
+  cập nhật vietype" trong phần "Khi có trục trặc".
+- Muốn tắt: bỏ chọn "Tự kiểm tra bản mới" trong menu. Khi đã tắt, vietype không kết nối
+  mạng.
+
+Quyền riêng tư
+- vietype chỉ kết nối mạng cho một việc: hỏi GitHub số phiên bản mới nhất, nhiều nhất mỗi
+  ngày một lần (xem mục "Kiểm tra bản mới"). Bạn tắt được việc này. Phím và chữ bạn gõ
+  không bao giờ được gửi đi đâu.
+- vietype không lưu phím bạn gõ. Nó chỉ nhớ chữ đang gõ và chữ vừa gõ xong (để bạn bấm
+  Shift hai lần đổi lại), cùng một con số cho biết dòng đang gõ nghiêng về tiếng nào. Tất
+  cả nằm trong bộ nhớ và bị bỏ đi khi bạn bấm chuột, bấm phím mũi tên hoặc đổi ứng dụng.
+- Ngay trước khi sửa một chữ, vietype dùng quyền Trợ năng để hỏi ô đang gõ là loại ô gì và
+  đọc vài ký tự ngay trước con trỏ. Nhờ vậy nó không xóa nhầm chữ khi ô đã đầy hoặc khi chữ
+  trên màn hình khác với chữ nó đang nhớ. Nó không lưu những ký tự này và không đọc phần
+  còn lại của ô.
+- Để nhớ bật/tắt theo từng ứng dụng, vietype đọc mã nhận dạng của ứng dụng đang mở (ví dụ
+  com.apple.Safari). Nó không đọc tiêu đề cửa sổ.
+- Cài đặt nằm trong file ~/Library/Preferences/com.tuanopoly.vietype.plist: các tùy chọn
+  chung, bảng gõ tắt, và danh sách mã ứng dụng kèm trạng thái bật/tắt. Danh sách này vẫn
+  còn sau khi bạn tắt "Nhớ bật/tắt theo từng ứng dụng"; muốn xóa thì làm bước 4 ở mục
+  "Gỡ bỏ".
+- Nếu vietype bị lỗi và tự thoát, nó ghi file báo cáo crash.txt trong thư mục
+  ~/Library/Application Support/vietype/. File chỉ có loại lỗi, vị trí lỗi trong mã nguồn
+  (dòng mã và các địa chỉ trong chương trình), phiên bản vietype, phiên bản macOS, loại
+  chip, giờ xảy ra lỗi và vietype đã chạy được bao lâu. Nó không chứa phím hay chữ bạn đã
+  gõ. Lần mở sau, vietype báo một lần rằng có file này, với nút "Mở thư mục" để xem nó
+  trong Finder. vietype không tự gửi file này đi đâu; bạn có thể mở nó bằng TextEdit để
+  xem trước khi gửi cho ai.
+
+Khi có trục trặc
+- Đang gõ thì tiếng Việt ngừng chạy ở mọi ứng dụng: thường là có một ứng dụng đang giữ chế
+  độ nhập bảo mật (Secure Input). Khi chế độ này bật, macOS giấu mọi phím với vietype. Nó
+  bật khi con trỏ nằm trong ô mật khẩu, khi bạn chọn "Secure Keyboard Entry" trong
+  Terminal, và có ứng dụng quên tắt nó. Khi chế độ này kéo dài hơn 3 giây mà con trỏ không
+  nằm trong ô mật khẩu, menu của vietype có hai dòng ở trên cùng, với tên ứng dụng đó:
+    <Ứng dụng> đang khóa bàn phím (Secure Input), vietype tạm dừng
+    Đóng ô mật khẩu hoặc thoát <Ứng dụng> để gõ tiếp.
+  Hai dòng này tự mất khi ứng dụng kia tắt chế độ đó. Hãy thử lần lượt:
+  1. Đóng cửa sổ hay trang có ô mật khẩu đang mở.
+  2. Trong Terminal, mở menu Terminal và bỏ chọn "Secure Keyboard Entry" nếu đang chọn.
+  3. Thoát ứng dụng quản lý mật khẩu hoặc ứng dụng vietype nêu tên, rồi mở lại.
+  4. Nếu vẫn chưa được, đăng xuất rồi đăng nhập lại máy.
+- Sau khi cập nhật vietype hoặc macOS, vietype không gõ được dù công tắc Trợ năng vẫn bật:
+  macOS đôi khi giữ quyền của bản cũ. Mở System Settings > Privacy & Security >
+  Accessibility, chọn vietype, bấm dấu - để xóa nó khỏi danh sách, rồi bấm dấu + và thêm
+  lại vietype từ Applications. Khi việc này xảy ra, vietype tự mở cửa sổ "Hãy thêm lại
+  vietype vào mục Trợ năng" với đúng các bước trên.
+- Sau khi máy ngủ dậy, mở khóa màn hình hoặc chuyển lại người dùng, vietype tự nối lại và
+  gõ được ngay. Nếu chưa, chọn "Thoát" trong menu rồi mở lại vietype từ Applications.
+- Biểu tượng trên thanh menu có hình tam giác cảnh báo: vietype chưa có quyền Trợ năng.
+  Làm lại mục "Cấp quyền Trợ năng".
+- Nếu vietype báo "thiếu bảng từ" (trong dòng chữ hiện ra khi để chuột lên chữ VI hoặc EN
+  trên thanh menu), ứng dụng đã hỏng. vietype vẫn gõ được dấu nhưng không tự nhận được
+  tiếng Anh. Hãy tải lại từ trang github.com/tuanopoly/vietype/releases.
+- Có lúc chính macOS tự sửa chữ (ví dụ TextEdit đổi "đi" thành "dì"). Việc này không phải do
+  vietype.
+  Muốn tắt: System Settings > Keyboard (Bàn phím) > Text Input (Nhập văn bản) > Edit
+  (Sửa) và bỏ chọn "Correct spelling automatically" (Tự động sửa chính tả).
+
+Gỡ bỏ
+1. Bấm vào chữ VI hay EN trên thanh menu. Bỏ chọn "Khởi động cùng macOS" nếu đã chọn, rồi
+   chọn "Thoát".
+2. Mở Applications và kéo vietype vào Thùng rác (Trash).
+3. Mở System Settings > Privacy & Security > Accessibility, chọn vietype và bấm dấu - .
+4. Nếu muốn xóa cả cài đặt, mở Terminal và chạy:
+   defaults delete com.tuanopoly.vietype
+5. Nếu vietype từng báo lỗi, xóa thêm thư mục báo cáo. Trong Terminal, chạy:
+   rm -r ~/Library/Application\ Support/vietype
+
+Báo lỗi và góp ý
+- Trang báo lỗi: github.com/tuanopoly/vietype/issues (cần tài khoản GitHub, miễn phí). Hãy
+  viết: bạn gõ những phím nào, bạn thấy gì, bạn muốn thấy gì, ở ứng dụng nào, máy dùng
+  macOS bản nào, và số phiên bản vietype trong mục "Giới thiệu".
+- Trang này công khai, ai cũng đọc được. Đừng dán mật khẩu hay nội dung riêng tư vào đó.
+- Nếu vietype từng báo lỗi và ghi file báo cáo, hãy mở file đó bằng TextEdit, đọc qua, rồi
+  dán nội dung vào báo cáo.
+
+Lưu ý trên Mac
+- Trong Safari và Chrome, Cmd+Z đi lùi qua từng bước vietype đã sửa, không xóa nguyên
+  chữ một lần. Ví dụ sau khi gõ "tiếng", bấm Cmd+Z có thể thấy "tiêng", bấm thêm thì thấy
+  "tie". Bấm Cmd+Z thêm vài lần, hoặc xóa chữ đó bằng Delete. Trong TextEdit và Notes, Cmd+Z
+  làm việc như bình thường.
+- Trong ô tìm kiếm của trang web trên Chrome, Cmd+Z có thể để lại một khoảng trắng hẹp.
+  Xóa nó bằng Delete.
+- Nếu Safari đang rất chậm, vietype có thể để nguyên phím bạn gõ cho một chữ thay vì sửa
+  sai. Gõ lại chữ đó.
+- vietype đoán đúng khoảng 99% trong bài thử, nhưng vẫn có lúc sai, nhất là chữ tiếng Anh
+  nằm giữa câu tiếng Việt mà cũng là chữ tiếng Việt có nghĩa (hair -> hải, list -> lít,
+  now -> nơ). Khi đó bấm Shift hai lần.
+- Vì vietype hiểu "zô" và "qá", một chữ tiếng Anh bắt đầu bằng z hoặc q đứng một mình ở đầu
+  dòng có thể bị đổi (zoo -> zô). Trong câu tiếng Anh, như "the zoo", chữ đó được giữ nguyên.
+- Phím do ứng dụng khác gửi (bàn phím ảo, ứng dụng tự điền) cũng đi qua Telex như phím bạn
+  gõ.
+- Đã thử: TextEdit, Notes, Terminal, Safari (ô văn bản, ô nhập, thanh địa chỉ) và Chrome
+  (ô văn bản, ô nhập, thanh địa chỉ). Chưa thử: Mail, Messages, Zalo, Messenger, Telegram,
+  Slack, Discord, Microsoft Word, Firefox và các ứng dụng khác. Mail và các ứng dụng dùng
+  cùng bộ hiển thị với Safari có thể gặp lỗi sửa chữ mà Safari từng gặp. Nếu thấy chữ sai
+  trong một ứng dụng, hãy báo lỗi và ghi tên ứng dụng đó.

@@ -1,0 +1,20 @@
+[package]
+name = "vietype-mac"
+version = "0.8.0"
+edition = "2021"
+license = "MIT"
+description = "vietype for macOS: Vietnamese input (Telex, VNI) in the menu bar"
+
+[[bin]]
+name = "vietype"
+path = "src/main.rs"
+
+[dependencies]
+vietype = { path = "../rust" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

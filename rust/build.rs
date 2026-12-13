@@ -375,6 +375,11 @@ fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=../assets/lang-data.bin.gz");
 
+    // The .rsrc object is a Windows COFF file; other linkers reject it.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
     let ico_path = PathBuf::from("../assets/vietype.ico");
     let manifest_path = PathBuf::from("app.manifest");
     let ico = fs::read(&ico_path).expect("read ../assets/vietype.ico");
