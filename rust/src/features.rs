@@ -5,17 +5,54 @@ use std::collections::HashMap;
 
 use crate::engine::to_lower_invariant;
 
+// Fold a char slice into a stack UTF-8 buffer (zero heap allocation for typical keys).
+#[inline]
+fn fold_chars_stack<'a>(chars: &[char], buf: &'a mut [u8; 128]) -> Option<&'a str> {
+    let mut p = 0usize;
+    for &c in chars {
+        if c.is_ascii() {
+            if p >= buf.len() {
+                return None;
+            }
+            buf[p] = c.to_ascii_lowercase() as u8;
+            p += 1;
+        } else {
+            let lc = to_lower_invariant(c);
+            let n = lc.len_utf8();
+            if p + n > buf.len() {
+                return None;
+            }
+            lc.encode_utf8(&mut buf[p..p + n]);
+            p += n;
+        }
+    }
+    // SAFETY: we only wrote valid ASCII bytes and char::encode_utf8 output.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[..p]) })
+}
+
+#[inline(always)]
+fn len_bit(char_len: usize) -> u64 {
+    if char_len < 63 {
+        1u64 << char_len
+    } else {
+        1u64 << 63
+    }
+}
+
 // Case-insensitive shortcut map that preserves the original display key string.
 #[derive(Debug, Clone, Default)]
 pub struct ShortcutMap {
     // lowercase key -> (original key, expansion)
     inner: HashMap<String, (String, String)>,
+    // Bitmask of key char-lengths present in `inner` (bit 63 = length >= 63).
+    len_mask: u64,
 }
 
 impl ShortcutMap {
     pub fn new() -> Self {
         Self {
             inner: HashMap::new(),
+            len_mask: 0,
         }
     }
 
@@ -25,6 +62,8 @@ impl ShortcutMap {
 
     pub fn insert(&mut self, key: String, val: String) {
         let folded = Self::fold_key(&key);
+        let clen = folded.chars().count();
+        self.len_mask |= len_bit(clen);
         self.inner.insert(folded, (key, val));
     }
 
@@ -36,7 +75,15 @@ impl ShortcutMap {
         self.inner.get(&Self::fold_key(key)).map(|(_, v)| v.as_str())
     }
 
+    #[inline]
     pub fn get_chars(&self, key: &[char]) -> Option<&str> {
+        if (self.len_mask & len_bit(key.len())) == 0 {
+            return None;
+        }
+        let mut buf = [0u8; 128];
+        if let Some(s) = fold_chars_stack(key, &mut buf) {
+            return self.inner.get(s).map(|(_, v)| v.as_str());
+        }
         let folded: String = key.iter().copied().map(to_lower_invariant).collect();
         self.inner.get(&folded).map(|(_, v)| v.as_str())
     }
@@ -236,12 +283,14 @@ pub const MAX_ENGLISH_WORDS: usize = 500;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WordList {
     inner: HashMap<String, String>,
+    len_mask: u64,
 }
 
 impl WordList {
     pub fn new() -> Self {
         Self {
             inner: HashMap::new(),
+            len_mask: 0,
         }
     }
 
@@ -266,6 +315,7 @@ impl WordList {
         if !self.inner.contains_key(&key) && self.inner.len() >= MAX_ENGLISH_WORDS {
             return false;
         }
+        self.len_mask |= len_bit(key.chars().count());
         self.inner.insert(key, w.to_string());
         true
     }
@@ -274,9 +324,14 @@ impl WordList {
         self.inner.contains_key(&Self::fold(word))
     }
 
+    #[inline]
     pub fn contains_chars(&self, chars: &[char]) -> bool {
-        if chars.is_empty() || self.inner.is_empty() {
+        if chars.is_empty() || (self.len_mask & len_bit(chars.len())) == 0 {
             return false;
+        }
+        let mut buf = [0u8; 128];
+        if let Some(s) = fold_chars_stack(chars, &mut buf) {
+            return self.inner.contains_key(s);
         }
         let folded: String = chars.iter().copied().map(to_lower_invariant).collect();
         self.inner.contains_key(&folded)

@@ -1,6 +1,6 @@
 [package]
 name = "vietype"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 license = "MIT"
 description = "Gõ tiếng Việt Telex và VNI"
@@ -16,6 +16,11 @@ path = "src/main.rs"
 [[bin]]
 name = "eval_verify"
 path = "src/bin/eval_verify.rs"
+
+[features]
+# When set (used by macOS universal .app bundles), lang-data.bin.gz is loaded from
+# Resources instead of embedded twice (once per CPU architecture).
+external-lang-data = []
 
 [dependencies]
 

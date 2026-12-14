@@ -1,8 +1,8 @@
-vietype 0.9.0 cho macOS: gõ tiếng Việt bằng Telex hoặc VNI
+vietype 0.9.1 cho macOS: gõ tiếng Việt bằng Telex hoặc VNI
 
 Cài đặt
 1. Chỉ tải vietype từ trang chính thức: github.com/tuanopoly/vietype/releases. Chọn file
-   vietype-mac-v0.9.0.zip.
+   vietype-mac-v0.9.1.zip.
    Nếu một người quen gửi file cho bạn, hãy làm mục "Kiểm tra file" trước khi mở.
 2. Mở thư mục Downloads (Tải về) và bấm đúp vào file zip. macOS giải nén ra vietype.app
    ngay bên cạnh.
@@ -24,7 +24,7 @@ Kiểm tra file
 Mã SHA-256 của file zip trong từng bản nằm trên trang github.com/tuanopoly/vietype/releases,
 ở phần mô tả của bản đó.
 Mở Terminal (trong Applications > Utilities), gõ lệnh sau rồi bấm Return:
-   shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.zip
+   shasum -a 256 ~/Downloads/vietype-mac-v0.9.1.zip
 Nếu dãy chữ số hiện ra khác mã trên trang, dù chỉ một ký tự, đừng mở file.
 Nếu một người quen gửi file cho bạn, hãy so với mã trên trang đó, hoặc nhờ họ nhắn mã trong
 một tin nhắn riêng hay đọc qua điện thoại.
@@ -65,8 +65,11 @@ Bật và tắt
 Trước khi dùng
 - Tắt bộ gõ khác (GoTiengViet, EVKey, OpenKey) nếu đang chạy, nếu không
   chữ sẽ bị thêm dấu hai lần.
-- Không dùng bàn phím tiếng Việt có sẵn của macOS cùng lúc. Bấm vào biểu tượng bàn phím
-  trên thanh menu (nếu có) và chọn ABC hoặc U.S. vietype đã được thử với ABC.
+- Bàn phím tiếng Việt có sẵn của macOS (Telex, Simple Telex, VNI, VIQR): khi bạn mở vietype
+  hoặc bật tiếng Việt, vietype tự chuyển bàn phím macOS sang ABC hoặc U.S. để hai bộ gõ không
+  đánh nhau. Nếu sau đó bạn chuyển lại sang bộ gõ tiếng Việt của macOS, vietype tự tạm dừng và
+  hiện dòng "Bấm để chuyển sang ABC" ở đầu menu. Các ngôn ngữ khác (Nhật, Hàn, Trung...) không
+  bị ảnh hưởng. vietype đã được thử với ABC.
 
 Tính năng
 - Tự nhận tiếng Anh và tiếng Việt (bật sẵn): bạn cứ gõ lẫn tiếng Anh và tiếng Việt, không

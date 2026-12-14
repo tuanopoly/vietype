@@ -2,7 +2,7 @@
 
 vietype types Vietnamese on Windows and macOS with Telex or VNI, and tells English words from Vietnamese ones on its own. Type `I like hats` and `em đi hát` in the same line and both come out right, with no key to switch. Both apps share one Rust typing engine with zero external crates.
 
-- **Windows 10 and 11.** One 954 KB native `.exe`, no installer, no admin rights, and no runtime to download. It starts in about 31 ms and uses about 2.3 MB of private memory (less than UniKey 4.6 RC2's 3.0 MB on Windows 11). Vietnamese guide: [docs/huong-dan.txt](docs/huong-dan.txt).
+- **Windows 10 and 11.** One 950 KB native `.exe`, no installer, no admin rights, and no runtime to download. It starts in about 31 ms and uses about 2.3 MB of private memory (less than UniKey 4.6 RC2's 3.0 MB on Windows 11). Vietnamese guide: [docs/huong-dan.txt](docs/huong-dan.txt).
 - **macOS 13 (Ventura) or later.** One universal menu-bar app for Apple silicon and Intel Macs, signed with a Developer ID and notarized by Apple, with no Dock icon. Full macOS guide: [mac/docs/README-mac.md](mac/docs/README-mac.md) (English) and [mac/docs/huong-dan-mac.txt](mac/docs/huong-dan-mac.txt) (Vietnamese).
 
 <p align="center">
@@ -11,19 +11,19 @@ vietype types Vietnamese on Windows and macOS with Telex or VNI, and tells Engli
 
 ## Download and install
 
-Get the latest `v0.9.0` release from the [Releases page](https://github.com/tuanopoly/vietype/releases), or use a package manager:
+Get the latest `v0.9.1` release from the [Releases page](https://github.com/tuanopoly/vietype/releases), or use a package manager:
 
 | System | Command or file |
 | --- | --- |
 | macOS, with [Homebrew](https://brew.sh) | `brew install --cask tuanopoly/tap/vietype` |
-| macOS, by hand | `vietype-mac-v0.9.0.dmg`: open it and drag `vietype.app` onto Applications |
+| macOS, by hand | `vietype-mac-v0.9.1.dmg`: open it and drag `vietype.app` onto Applications |
 | Windows, with [Scoop](https://scoop.sh) | `scoop install https://raw.githubusercontent.com/tuanopoly/vietype/main/packaging/scoop/vietype.json` |
 | Windows, with WinGet | `winget install tuanopoly.vietype`, once [the package request](https://github.com/microsoft/winget-pkgs/pull/505067) is merged |
-| Windows, by hand | `vietype-v0.9.0.zip`, as below |
+| Windows, by hand | `vietype-v0.9.1.zip`, as below |
 
 Homebrew and the disk image install the same notarized app as the macOS zip. Scoop and WinGet install the same `vietype.exe` as the Windows zip and check its SHA-256 for you. After that, start at the step that opens the app.
 
-### Windows (`vietype-v0.9.0.zip`)
+### Windows (`vietype-v0.9.1.zip`)
 
 The zip holds `vietype.exe` and `huong-dan.txt` (a guide in Vietnamese).
 
@@ -33,15 +33,15 @@ The zip holds `vietype.exe` and `huong-dan.txt` (a guide in Vietnamese).
 
 A `V` icon appears in the system tray. Press and release Ctrl+Shift alone (or Alt+Z, if you pick it in "Phím bật/tắt tiếng Việt"), or left-click the icon, to switch between Vietnamese (`V`) and English (`E`). Right-click the icon for the menu: Telex or VNI, old or new tone placement (`hòa` or `hoà`), language detection, the toggle and flip keys, words that stay English, text shortcuts, start with Windows, and updates.
 
-### macOS (`vietype-mac-v0.9.0.dmg` or `vietype-mac-v0.9.0.zip`)
+### macOS (`vietype-mac-v0.9.1.dmg` or `vietype-mac-v0.9.1.zip`)
 
-1. Download `vietype-mac-v0.9.0.dmg` (or the zip) from the [Releases page](https://github.com/tuanopoly/vietype/releases).
-2. Check the hash in Terminal with `shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.dmg` and compare it with the SHA-256 in the release notes.
+1. Download `vietype-mac-v0.9.1.dmg` (or the zip) from the [Releases page](https://github.com/tuanopoly/vietype/releases).
+2. Check the hash in Terminal with `shasum -a 256 ~/Downloads/vietype-mac-v0.9.1.dmg` and compare it with the SHA-256 in the release notes.
 3. Open the disk image and drag `vietype.app` onto the Applications link. The zip holds the same `vietype.app` and `huong-dan-mac.txt`: unzip it and drag `vietype.app` into Applications. Do not run it from Downloads: macOS ties the Accessibility permission to the app's location.
 4. Open vietype from Applications. Because the release is signed with a Developer ID and notarized, macOS asks once whether to open an app downloaded from the Internet; click Open.
 5. Grant Accessibility permission when the first-run guide appears (System Settings > Privacy & Security > Accessibility > turn on vietype). No restart is needed; the window closes on its own as soon as permission takes effect.
 
-A `VI` or `EN` icon appears in the menu bar. Press and release Control+Shift alone (or Option+Z, if you pick it in "Phím bật/tắt"), or use the menu, to switch languages. Turn off other Vietnamese input tools and the built-in macOS Vietnamese input sources first, and use the ABC or U.S. layout. See [mac/docs/README-mac.md](mac/docs/README-mac.md) for troubleshooting, login-item setup, and importing shortcuts from Windows.
+A `VI` or `EN` icon appears in the menu bar. Press and release Control+Shift alone (or Option+Z, if you pick it in "Phím bật/tắt"), or use the menu, to switch languages. Turn off other Vietnamese input tools first. If Apple's built-in Vietnamese keyboard (Telex, Simple Telex, VNI, or VIQR) is active when vietype starts or turns on, vietype switches macOS to ABC or U.S. for you; if you switch back to it later, vietype pauses and shows a one-click switch in the menu. See [mac/docs/README-mac.md](mac/docs/README-mac.md) for troubleshooting, login-item setup, and importing shortcuts from Windows.
 
 <p align="center">
   <img src="mac/assets/preview/guide-permission-light.png" alt="First-run Accessibility permission guide on macOS" width="420">

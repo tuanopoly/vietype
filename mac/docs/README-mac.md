@@ -18,9 +18,9 @@ brew install --cask tuanopoly/tap/vietype
 
 Then go to step 3. To install by hand:
 
-1. Download `vietype-mac-v0.9.0.dmg` from the [Releases page](../../releases).
+1. Download `vietype-mac-v0.9.1.dmg` from the [Releases page](../../releases).
 2. Open the disk image. Drag `vietype.app` onto the Applications link. (The release also has
-   `vietype-mac-v0.9.0.zip` with the same app: open the zip and drag `vietype.app` into
+   `vietype-mac-v0.9.1.zip` with the same app: open the zip and drag `vietype.app` into
    Applications.) Do not run it from Downloads: macOS ties the
    permission to the app where it is.
 3. Open vietype from Applications. The release is signed with a Developer ID and notarized, so
@@ -30,7 +30,7 @@ Then go to step 3. To install by hand:
 An icon appears in the menu bar: `VI` in a filled box while Vietnamese is on, `EN` in an outlined
 box while it is off. There is no Dock icon.
 
-To check the download, run `shasum -a 256 ~/Downloads/vietype-mac-v0.9.0.dmg` (or the zip) and compare the
+To check the download, run `shasum -a 256 ~/Downloads/vietype-mac-v0.9.1.dmg` (or the zip) and compare the
 result with the SHA-256 in the release notes on the Releases page.
 
 ## Permission
@@ -83,8 +83,13 @@ and the warning triangle goes away.
 Telex: `s f r x j` for sắc, huyền, hỏi, ngã, nặng, `z` removes the tone, `aa ee oo aw ow uw dd`
 give `â ê ô ă ơ ư đ`. VNI: `1`-`5` for the tones, `0` removes it, `6` â ê ô, `7` ơ ư, `8` ă, `9` đ.
 
-Turn off other Vietnamese input tools and the built-in macOS Vietnamese input sources first, and
-use the ABC or U.S. layout. vietype was tested with ABC.
+Turn off other Vietnamese input tools (EVKey, OpenKey, GoTiengViet) first. vietype works on top of
+the ABC or U.S. layout (tested with ABC). If macOS's built-in Vietnamese keyboard (Telex, Simple
+Telex, VNI, VIQR, or Vietnamese) is selected when vietype starts or when you turn Vietnamese on,
+vietype switches macOS to ABC or U.S. for you. If you switch back to macOS's built-in Vietnamese
+layout while vietype is running, vietype pauses itself so the two do not fight, and shows a
+one-click "Bấm để chuyển sang ABC" line in the menu. Other languages (Japanese, Korean, Chinese)
+are left alone.
 
 ### Shortcuts from Windows
 

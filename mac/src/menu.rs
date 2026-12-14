@@ -4,6 +4,7 @@
 // something needs the user:
 //
 //   (no permission)  vietype chưa có quyền Trợ năng, chưa gõ được. Bấm để xem cách bật
+//   (conflict)       Đang bật <Telex> của macOS, vietype tạm dừng. Bấm để chuyển sang ABC
 //   (secure input)   <App> đang khóa bàn phím (Secure Input), vietype tạm dừng
 //                    Đóng ô mật khẩu hoặc thoát <App> để gõ tiếp.
 //   (update)         Có bản vietype mới: <ver>. Bấm để tải về
@@ -70,10 +71,12 @@ pub enum Cmd {
     FlipOff,
     ShortcutsInEnglish,
     EnglishWords,
+    ConflictSource,
 }
 
-pub const ALL: [Cmd; 25] = [
+pub const ALL: [Cmd; 26] = [
     Cmd::Problem,
+    Cmd::ConflictSource,
     Cmd::On,
     Cmd::Telex,
     Cmd::Vni,
@@ -103,7 +106,7 @@ pub const ALL: [Cmd; 25] = [
 /// Menu groups, top to bottom, separated by lines. The first group holds
 /// the status lines; its separator hides when none of them shows.
 pub const GROUPS: [&[Cmd]; 6] = [
-    &[Cmd::Problem, Cmd::SecureStuck, Cmd::SecureHint, Cmd::UpdateAvailable],
+    &[Cmd::Problem, Cmd::ConflictSource, Cmd::SecureStuck, Cmd::SecureHint, Cmd::UpdateAvailable],
     &[Cmd::On, Cmd::HotkeyMenu],
     &[Cmd::Telex, Cmd::Vni],
     &[
@@ -183,11 +186,12 @@ impl Cmd {
             Cmd::SecureStuck => "Một ứng dụng đang khóa bàn phím (Secure Input), vietype tạm dừng",
             Cmd::SecureHint => "Đóng ô mật khẩu hoặc thoát ứng dụng đó để gõ tiếp.",
             Cmd::UpdateAvailable => "Có bản vietype mới. Bấm để tải về",
+            Cmd::ConflictSource => "Đang bật bộ gõ Tiếng Việt của macOS, vietype tạm dừng. Bấm để chuyển sang ABC",
         }
     }
 
     pub fn is_status_line(self) -> bool {
-        matches!(self, Cmd::Problem | Cmd::SecureStuck | Cmd::SecureHint | Cmd::UpdateAvailable)
+        matches!(self, Cmd::Problem | Cmd::ConflictSource | Cmd::SecureStuck | Cmd::SecureHint | Cmd::UpdateAvailable)
     }
 }
 
@@ -197,6 +201,12 @@ pub fn line(cmd: Cmd, s: &AppState, x: &Extra) -> Line {
     let secure = s.flags.secure_input_pid != 0 && !s.flags.no_permission;
     match cmd {
         Cmd::Problem => l.visible = s.flags.no_permission,
+        Cmd::ConflictSource => {
+            l.visible = s.flags.conflict_source && !s.flags.no_permission;
+            if let Some(name) = s.conflict_source_name.as_deref().filter(|n| !n.trim().is_empty()) {
+                l.title = format!("Đang bật {} của macOS, vietype tạm dừng. Bấm để chuyển sang ABC", name.trim());
+            }
+        }
         Cmd::SecureStuck => {
             l.visible = secure;
             l.enabled = false;
@@ -308,6 +318,11 @@ pub fn title_for(s: &AppState) -> &'static str {
 pub fn tooltip_for(s: &AppState, x: &Extra) -> String {
     let mut t = if s.flags.no_permission {
         "vietype: chưa có quyền Trợ năng, chưa gõ được".to_string()
+    } else if s.flags.conflict_source {
+        match s.conflict_source_name.as_deref().filter(|n| !n.trim().is_empty()) {
+            Some(n) => format!("vietype: tạm dừng, đang bật {} của macOS", n.trim()),
+            None => "vietype: tạm dừng, đang bật bộ gõ Tiếng Việt của macOS".to_string(),
+        }
     } else if s.flags.secure_input_pid != 0 {
         match x.secure_app.as_deref().filter(|a| !a.trim().is_empty()) {
             Some(a) => format!("vietype: tạm dừng, {} đang khóa bàn phím (Secure Input)", a.trim()),
@@ -471,6 +486,9 @@ fn run_command(cmd: Cmd) {
     let mut is_state = false;
     state::update(|s| is_state = apply(cmd, s));
     if is_state {
+        if cmd == Cmd::On && state::with(|s| s.enabled) {
+            app::switch_away_from_vietnamese_im();
+        }
         if cmd == Cmd::UpdateCheck && state::with(|s| s.update_check) {
             update::check_in_background();
         }
@@ -478,6 +496,7 @@ fn run_command(cmd: Cmd) {
     }
     match cmd {
         Cmd::Problem => onboarding::show(),
+        Cmd::ConflictSource => app::switch_away_from_vietnamese_im(),
         Cmd::EditShortcuts => shortcuts_window::open(),
         Cmd::EnglishWords => english_words_window::open(),
         Cmd::StartAtLogin => {
@@ -875,6 +894,7 @@ mod tests {
             Cmd::About,
             Cmd::Quit,
             Cmd::Problem,
+            Cmd::ConflictSource,
             Cmd::EditShortcuts,
             Cmd::EnglishWords,
             Cmd::HotkeyMenu,
@@ -974,6 +994,27 @@ mod tests {
         assert!(!any_status_line(&s, &x));
         s.flags.tables_failed = true;
         assert_eq!(tooltip_for(&s, &x), "vietype: tiếng Việt, Telex (thiếu bảng từ)");
+    }
+
+    #[test]
+    fn conflict_source_line_and_tooltip() {
+        let mut s = AppState::default();
+        let x = Extra::default();
+        assert!(!line(Cmd::ConflictSource, &s, &x).visible);
+        s.flags.conflict_source = true;
+        let l = line(Cmd::ConflictSource, &s, &x);
+        assert!(l.visible && l.enabled);
+        assert_eq!(l.title, Cmd::ConflictSource.title());
+        assert_eq!(tooltip_for(&s, &x), "vietype: tạm dừng, đang bật bộ gõ Tiếng Việt của macOS");
+        s.conflict_source_name = Some("Simple Telex".into());
+        assert_eq!(
+            line(Cmd::ConflictSource, &s, &x).title,
+            "Đang bật Simple Telex của macOS, vietype tạm dừng. Bấm để chuyển sang ABC"
+        );
+        assert_eq!(tooltip_for(&s, &x), "vietype: tạm dừng, đang bật Simple Telex của macOS");
+        // No permission hides the conflict line.
+        s.flags.no_permission = true;
+        assert!(!line(Cmd::ConflictSource, &s, &x).visible);
     }
 
     #[test]

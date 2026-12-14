@@ -1,8 +1,8 @@
+use std::mem::MaybeUninit;
+
 // Vietnamese input engine. Pure functions, no I/O.
 // process(word, key, method, new_style) takes the word currently on screen and one typed key,
 // and returns what the word should become.
-
-use std::cell::RefCell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMethod {
@@ -67,21 +67,68 @@ const ROW_MOD: [u8; 12] = [
     MOD_NONE, MOD_HORN, MOD_NONE,
 ];
 
-// Direct lookup for every Vietnamese vowel and đ/Đ (all codepoints < 0x1F00):
+// Direct lookup for every Vietnamese vowel and đ/Đ in two tiny tables (529 bytes total,
+// fits in L1 cache instead of a 7.9 KB sparse array):
+//   0x0000..=0x01B0 (ASCII, Latin-1, ă/Ă, đ/Đ, ĩ/Ĩ, ũ/Ũ, ơ/Ơ, ư/Ư)
+//   0x1EA0..=0x1EFF (Vietnamese precomposed vowels)
 // 0 = other, 1..72 = LOWER_CHARS[info-1], 73..144 = UPPER_CHARS[info-73], 254 = 'đ', 255 = 'Đ'.
-const CHAR_INFO: [u8; 0x1F00] = build_char_info();
+const CHAR_INFO_LO_LEN: usize = 0x01B1;
+const CHAR_INFO_VN_BASE: usize = 0x1EA0;
+const CHAR_INFO_VN_LEN: usize = 0x0060;
 
-const fn build_char_info() -> [u8; 0x1F00] {
-    let mut t = [0u8; 0x1F00];
+const CHAR_INFO_LO: [u8; CHAR_INFO_LO_LEN] = build_char_info_lo();
+const CHAR_INFO_VN: [u8; CHAR_INFO_VN_LEN] = build_char_info_vn();
+
+const fn build_char_info_lo() -> [u8; CHAR_INFO_LO_LEN] {
+    let mut t = [0u8; CHAR_INFO_LO_LEN];
     let mut i = 0;
     while i < 72 {
-        t[LOWER_CHARS[i] as usize] = (i + 1) as u8;
-        t[UPPER_CHARS[i] as usize] = (i + 73) as u8;
+        let lc = LOWER_CHARS[i] as usize;
+        if lc < CHAR_INFO_LO_LEN {
+            t[lc] = (i + 1) as u8;
+        } else {
+            assert!(lc >= CHAR_INFO_VN_BASE && lc < CHAR_INFO_VN_BASE + CHAR_INFO_VN_LEN);
+        }
+        let uc = UPPER_CHARS[i] as usize;
+        if uc < CHAR_INFO_LO_LEN {
+            t[uc] = (i + 73) as u8;
+        } else {
+            assert!(uc >= CHAR_INFO_VN_BASE && uc < CHAR_INFO_VN_BASE + CHAR_INFO_VN_LEN);
+        }
         i += 1;
     }
     t['đ' as usize] = 254;
     t['Đ' as usize] = 255;
     t
+}
+
+const fn build_char_info_vn() -> [u8; CHAR_INFO_VN_LEN] {
+    let mut t = [0u8; CHAR_INFO_VN_LEN];
+    let mut i = 0;
+    while i < 72 {
+        let lc = LOWER_CHARS[i] as usize;
+        if lc >= CHAR_INFO_VN_BASE && lc < CHAR_INFO_VN_BASE + CHAR_INFO_VN_LEN {
+            t[lc - CHAR_INFO_VN_BASE] = (i + 1) as u8;
+        }
+        let uc = UPPER_CHARS[i] as usize;
+        if uc >= CHAR_INFO_VN_BASE && uc < CHAR_INFO_VN_BASE + CHAR_INFO_VN_LEN {
+            t[uc - CHAR_INFO_VN_BASE] = (i + 73) as u8;
+        }
+        i += 1;
+    }
+    t
+}
+
+#[inline(always)]
+fn char_info(c: char) -> u8 {
+    let u = c as usize;
+    if u < CHAR_INFO_LO_LEN {
+        CHAR_INFO_LO[u]
+    } else if u >= CHAR_INFO_VN_BASE && u < CHAR_INFO_VN_BASE + CHAR_INFO_VN_LEN {
+        CHAR_INFO_VN[u - CHAR_INFO_VN_BASE]
+    } else {
+        0
+    }
 }
 
 // Single-letter initials: b c d g h k l m n p q r s t v x z
@@ -122,49 +169,71 @@ const R_Y: u32 = 12;
 const DRAWN_OUT_MIN: usize = 2;
 
 #[derive(Clone, Copy, Default)]
-struct VChar {
+pub struct VChar {
     b: char,  // base letter, lower case
     m: u8,    // MOD_*
     tone: u8, // 0..5
     up: bool, // upper case
 }
 
-thread_local! {
-    static TLS_WORK: RefCell<Vec<VChar>> = RefCell::new(Vec::with_capacity(128));
-    static TLS_OUT: RefCell<Vec<char>> = RefCell::new(Vec::with_capacity(128));
+#[inline(always)]
+pub fn scrub_vchars(v: &mut Vec<VChar>) {
+    v.fill(VChar::default());
+    v.clear();
 }
 
-// Composer calls this when it drops a word, so the work buffers hold no typed text.
-pub fn scrub() {
-    TLS_WORK.with(|cell| {
-        let mut w = cell.borrow_mut();
-        for x in w.iter_mut() {
-            *x = VChar::default();
-        }
-        w.clear();
-    });
-    TLS_OUT.with(|cell| {
-        let mut o = cell.borrow_mut();
-        for x in o.iter_mut() {
-            *x = '\0';
-        }
-        o.clear();
-    });
+pub fn decompose_slice_into(chars: &[char], out: &mut Vec<VChar>) {
+    out.clear();
+    for &c in chars {
+        out.push(decompose_char(c));
+    }
 }
+
+pub fn is_valid_vietnamese_vchars(w: &[VChar]) -> bool {
+    !w.is_empty() && is_valid_vietnamese_core(w)
+}
+
+const STACK_CAP: usize = 72;
+
+// Decomposes `slice` into a stack buffer (falling back to a Vec only for > 72 chars),
+// runs `f`, and scrubs the initialized prefix to zero before returning.
+#[inline]
+fn with_decomposed<R>(slice: &[char], f: impl FnOnce(&[VChar]) -> R) -> R {
+    if slice.len() <= STACK_CAP {
+        let mut buf = [const { MaybeUninit::<VChar>::uninit() }; STACK_CAP];
+        for (slot, &c) in buf.iter_mut().zip(slice.iter()) {
+            slot.write(decompose_char(c));
+        }
+        // SAFETY: 0..slice.len() were just initialized.
+        let view = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const VChar, slice.len()) };
+        let res = f(view);
+        for slot in &mut buf[..slice.len()] {
+            slot.write(VChar::default());
+        }
+        res
+    } else {
+        let mut vec: Vec<VChar> = slice.iter().map(|&c| decompose_char(c)).collect();
+        let res = f(&vec);
+        scrub_vchars(&mut vec);
+        res
+    }
+}
+
+// Buffers are scrubbed on every return; kept for API compatibility.
+#[inline(always)]
+pub fn scrub() {}
 
 #[inline]
 pub fn to_lower_invariant(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_lowercase();
     }
-    if (c as u32) < 0x1F00 {
-        let info = CHAR_INFO[c as usize];
-        if info >= 73 && info <= 144 {
-            return LOWER_CHARS[(info - 73) as usize];
-        }
-        if info == 255 {
-            return 'đ';
-        }
+    let info = char_info(c);
+    if (73..=144).contains(&info) {
+        return LOWER_CHARS[(info - 73) as usize];
+    }
+    if info == 255 {
+        return 'đ';
     }
     let mut it = c.to_lowercase();
     let first = it.next().unwrap_or(c);
@@ -181,14 +250,12 @@ pub fn to_upper_invariant(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_uppercase();
     }
-    if (c as u32) < 0x1F00 {
-        let info = CHAR_INFO[c as usize];
-        if info >= 1 && info <= 72 {
-            return UPPER_CHARS[(info - 1) as usize];
-        }
-        if info == 254 {
-            return 'Đ';
-        }
+    let info = char_info(c);
+    if (1..=72).contains(&info) {
+        return UPPER_CHARS[(info - 1) as usize];
+    }
+    if info == 254 {
+        return 'Đ';
     }
     let mut it = c.to_uppercase();
     let first = it.next().unwrap_or(c);
@@ -201,22 +268,17 @@ pub fn to_upper_invariant(c: char) -> char {
 
 #[inline]
 pub fn is_vowel_char(c: char) -> bool {
-    if (c as u32) < 0x1F00 {
-        let info = CHAR_INFO[c as usize];
-        return info != 0 && info <= 144;
-    }
-    false
+    let info = char_info(c);
+    info != 0 && info <= 144
 }
 
 // Returns 0..11 vowel row for any Vietnamese vowel (upper or lower), or -1 otherwise.
 #[inline]
 pub fn vowel_row(c: char) -> i32 {
-    if (c as u32) < 0x1F00 {
-        let info = CHAR_INFO[c as usize];
-        if info != 0 && info <= 144 {
-            let idx = if info <= 72 { info - 1 } else { info - 73 };
-            return (idx / 6) as i32;
-        }
+    let info = char_info(c);
+    if info != 0 && info <= 144 {
+        let idx = if info <= 72 { info - 1 } else { info - 73 };
+        return (idx / 6) as i32;
     }
     -1
 }
@@ -242,7 +304,7 @@ pub fn digit_prefix(word: &[char]) -> usize {
     p
 }
 
-pub fn process(word: &str, key: char, method: InputMethod, new_style: bool) -> String {
+    pub fn process(word: &str, key: char, method: InputMethod, new_style: bool) -> String {
     let chars: Vec<char> = word.chars().collect();
     let p = digit_prefix(&chars);
     let mut w: Vec<VChar> = Vec::with_capacity(chars.len() - p + 2);
@@ -257,6 +319,7 @@ pub fn process(word: &str, key: char, method: InputMethod, new_style: bool) -> S
     for &vc in &w {
         out.push(compose_char(vc));
     }
+    scrub_vchars(&mut w);
     out
 }
 
@@ -267,63 +330,58 @@ pub struct StepResult {
     pub has_marks: bool,
 }
 
-// Single-pass step for Composer::letter: decomposes once, applies key, checks
-// has_vowel / can_start_vietnamese / has_marks on the same buffer, and writes the
-// composed characters into out_buf.
-pub fn process_step(
-    word: &[char],
+// Incremental step for Composer::letter using a persistent Vec<VChar> (avoids
+// re-decomposing the word on every keystroke and skips recomposing on plain appends).
+pub fn step_in_place(
+    w: &mut Vec<VChar>,
+    digit_prefix_slice: &[char],
+    word_buf: &[char],
     key: char,
     method: InputMethod,
     new_style: bool,
     check_can_start: bool,
     out_buf: &mut Vec<char>,
 ) -> StepResult {
-    let p = digit_prefix(word);
     let mut has_vowel = false;
     let mut has_marks = false;
     let mut can_start = true;
 
-    let done = TLS_WORK.with(|cell| {
-        let mut w = cell.borrow_mut();
-        w.clear();
-        for &c in &word[p..] {
-            w.push(decompose_char(c));
-        }
-        let done = step_key(&mut w, key, method, new_style);
+    let modified = step_key(w, key, method, new_style);
 
-        if check_can_start {
-            for vc in w.iter() {
-                if is_vowel(vc.b) {
-                    has_vowel = true;
-                    break;
-                }
+    if check_can_start {
+        for vc in w.iter() {
+            if is_vowel(vc.b) {
+                has_vowel = true;
+                break;
             }
-            if has_vowel {
-                let mut vs = 0;
-                let mut ve = 0;
-                can_start = parse(&w, &mut vs, &mut ve, false, true);
-                if !can_start {
-                    for vc in w.iter() {
-                        if vc.m != MOD_NONE || vc.tone != 0 {
-                            has_marks = true;
-                            break;
-                        }
+        }
+        if has_vowel {
+            let mut vs = 0;
+            let mut ve = 0;
+            can_start = parse(w, &mut vs, &mut ve, false, true);
+            if !can_start {
+                for vc in w.iter() {
+                    if vc.m != MOD_NONE || vc.tone != 0 {
+                        has_marks = true;
+                        break;
                     }
                 }
             }
         }
+    }
 
+    let unchanged_append = if !modified && key.is_ascii() {
+        true
+    } else {
         out_buf.clear();
-        out_buf.extend_from_slice(&word[..p]);
+        out_buf.extend_from_slice(digit_prefix_slice);
         for &vc in w.iter() {
             out_buf.push(compose_char(vc));
         }
-        done
-    });
-
-    let _ = done;
-    let unchanged_append =
-        out_buf.len() == word.len() + 1 && out_buf[word.len()] == key && &out_buf[..word.len()] == word;
+        out_buf.len() == word_buf.len() + 1
+            && out_buf[word_buf.len()] == key
+            && &out_buf[..word_buf.len()] == word_buf
+    };
 
     StepResult {
         unchanged_append,
@@ -333,23 +391,22 @@ pub fn process_step(
     }
 }
 
-// Folds raw keys into their Telex/VNI form in a single VChar buffer with no intermediate strings.
+// Folds raw keys into their Telex/VNI form in a single buffer with no intermediate strings.
 pub fn fold_into(keys: &[char], method: InputMethod, new_style: bool, out_buf: &mut Vec<char>) {
     let p = digit_prefix(keys);
-    TLS_WORK.with(|cell| {
-        let mut w = cell.borrow_mut();
-        w.clear();
-        for &k in &keys[p..] {
-            step_key(&mut w, k, method, new_style);
-        }
-        out_buf.clear();
-        out_buf.extend_from_slice(&keys[..p]);
-        for &vc in w.iter() {
-            out_buf.push(compose_char(vc));
-        }
-    });
+    let mut w: Vec<VChar> = Vec::with_capacity(keys.len() - p + 2);
+    for &k in &keys[p..] {
+        step_key(&mut w, k, method, new_style);
+    }
+    out_buf.clear();
+    out_buf.extend_from_slice(&keys[..p]);
+    for &vc in &w {
+        out_buf.push(compose_char(vc));
+    }
+    scrub_vchars(&mut w);
 }
 
+#[inline]
 fn step_key(w: &mut Vec<VChar>, key: char, method: InputMethod, new_style: bool) -> bool {
     let done = match method {
         InputMethod::Telex => telex(w, key, new_style),
@@ -357,9 +414,9 @@ fn step_key(w: &mut Vec<VChar>, key: char, method: InputMethod, new_style: bool)
     };
     if !done {
         w.push(lit(key));
-        normalize(w, new_style);
+        return normalize(w, new_style);
     }
-    done
+    true
 }
 
 pub fn can_start_vietnamese_str(word: &str) -> bool {
@@ -376,15 +433,10 @@ pub fn can_start_vietnamese(word: &[char]) -> bool {
     if slice.is_empty() {
         return true;
     }
-    TLS_WORK.with(|cell| {
-        let mut w = cell.borrow_mut();
-        w.clear();
-        for &c in slice {
-            w.push(decompose_char(c));
-        }
+    with_decomposed(slice, |w| {
         let mut vs = 0;
         let mut ve = 0;
-        parse(&w, &mut vs, &mut ve, false, true)
+        parse(w, &mut vs, &mut ve, false, true)
     })
 }
 
@@ -402,14 +454,7 @@ pub fn is_chat_spelling(word: &[char]) -> bool {
     if slice.is_empty() {
         return false;
     }
-    TLS_WORK.with(|cell| {
-        let mut w = cell.borrow_mut();
-        w.clear();
-        for &c in slice {
-            w.push(decompose_char(c));
-        }
-        is_chat_spelling_core(&w)
-    })
+    with_decomposed(slice, is_chat_spelling_core)
 }
 
 fn is_chat_spelling_core(w: &[VChar]) -> bool {
@@ -444,14 +489,7 @@ pub fn is_valid_vietnamese(word: &[char]) -> bool {
     if slice.is_empty() {
         return false;
     }
-    TLS_WORK.with(|cell| {
-        let mut w = cell.borrow_mut();
-        w.clear();
-        for &c in slice {
-            w.push(decompose_char(c));
-        }
-        is_valid_vietnamese_core(&w)
-    })
+    with_decomposed(slice, is_valid_vietnamese_core)
 }
 
 fn is_valid_vietnamese_core(w: &[VChar]) -> bool {
@@ -586,101 +624,98 @@ fn is_valid_vietnamese_core(w: &[VChar]) -> bool {
     true
 }
 
-const fn vk2(a: u32, b: u32) -> usize {
-    ((a << 4) | b) as usize
-}
-
-const fn vk3(a: u32, b: u32, c: u32) -> usize {
-    ((a << 8) | (b << 4) | c) as usize
-}
-
 const VK_OPEN_OR_CLOSED: u8 = 1;
 const VK_CLOSED_ONLY: u8 = 2;
 const VK_OPEN_ONLY: u8 = 4;
 const VK_PALATAL: u8 = 8;
 
-const VOWEL_KIND: [u8; 4096] = {
-    let mut t = [0u8; 4096];
-    // Open or closed
-    t[R_A as usize] |= VK_OPEN_OR_CLOSED | VK_PALATAL;
-    t[R_E as usize] |= VK_OPEN_OR_CLOSED;
-    t[R_EE as usize] |= VK_OPEN_OR_CLOSED | VK_PALATAL;
-    t[R_I as usize] |= VK_OPEN_OR_CLOSED | VK_PALATAL;
-    t[R_O as usize] |= VK_OPEN_OR_CLOSED;
-    t[R_OO as usize] |= VK_OPEN_OR_CLOSED;
-    t[R_OW as usize] |= VK_OPEN_OR_CLOSED;
-    t[R_U as usize] |= VK_OPEN_OR_CLOSED;
-    t[R_UW as usize] |= VK_OPEN_OR_CLOSED;
-    t[R_Y as usize] |= VK_OPEN_OR_CLOSED | VK_PALATAL;
-    t[vk2(R_O, R_A)] |= VK_OPEN_OR_CLOSED | VK_PALATAL;
-    t[vk2(R_O, R_E)] |= VK_OPEN_OR_CLOSED;
-    t[vk2(R_U, R_EE)] |= VK_OPEN_OR_CLOSED | VK_PALATAL;
-    t[vk2(R_U, R_Y)] |= VK_OPEN_OR_CLOSED | VK_PALATAL;
+const fn vk2(a: u32, b: u32) -> u32 {
+    (a << 4) | b
+}
 
-    // Closed only
-    t[R_AW as usize] |= VK_CLOSED_ONLY;
-    t[R_AA as usize] |= VK_CLOSED_ONLY;
-    t[vk2(R_I, R_EE)] |= VK_CLOSED_ONLY;
-    t[vk2(R_O, R_AW)] |= VK_CLOSED_ONLY;
-    t[vk2(R_U, R_AA)] |= VK_CLOSED_ONLY;
-    t[vk2(R_U, R_OO)] |= VK_CLOSED_ONLY;
-    t[vk2(R_UW, R_OW)] |= VK_CLOSED_ONLY;
-    t[vk2(R_Y, R_EE)] |= VK_CLOSED_ONLY;
-    t[vk3(R_U, R_Y, R_EE)] |= VK_CLOSED_ONLY;
+const fn vk3(a: u32, b: u32, c: u32) -> u32 {
+    (a << 8) | (b << 4) | c
+}
 
-    // Open only
-    t[vk2(R_A, R_I)] |= VK_OPEN_ONLY;
-    t[vk2(R_A, R_O)] |= VK_OPEN_ONLY;
-    t[vk2(R_A, R_U)] |= VK_OPEN_ONLY;
-    t[vk2(R_AA, R_U)] |= VK_OPEN_ONLY;
-    t[vk2(R_A, R_Y)] |= VK_OPEN_ONLY;
-    t[vk2(R_AA, R_Y)] |= VK_OPEN_ONLY;
-    t[vk2(R_E, R_O)] |= VK_OPEN_ONLY;
-    t[vk2(R_EE, R_U)] |= VK_OPEN_ONLY;
-    t[vk2(R_I, R_A)] |= VK_OPEN_ONLY;
-    t[vk2(R_I, R_U)] |= VK_OPEN_ONLY;
-    t[vk2(R_O, R_I)] |= VK_OPEN_ONLY;
-    t[vk2(R_OO, R_I)] |= VK_OPEN_ONLY;
-    t[vk2(R_OW, R_I)] |= VK_OPEN_ONLY;
-    t[vk2(R_U, R_A)] |= VK_OPEN_ONLY;
-    t[vk2(R_UW, R_A)] |= VK_OPEN_ONLY;
-    t[vk2(R_U, R_I)] |= VK_OPEN_ONLY;
-    t[vk2(R_UW, R_I)] |= VK_OPEN_ONLY;
-    t[vk2(R_U, R_OW)] |= VK_OPEN_ONLY;
-    t[vk2(R_UW, R_U)] |= VK_OPEN_ONLY;
-    t[vk2(R_Y, R_U)] |= VK_OPEN_ONLY;
-    t[vk3(R_O, R_A, R_I)] |= VK_OPEN_ONLY;
-    t[vk3(R_O, R_A, R_Y)] |= VK_OPEN_ONLY;
-    t[vk3(R_O, R_E, R_O)] |= VK_OPEN_ONLY;
-    t[vk3(R_U, R_AA, R_Y)] |= VK_OPEN_ONLY;
-    t[vk3(R_U, R_OO, R_I)] |= VK_OPEN_ONLY;
-    t[vk3(R_UW, R_OW, R_I)] |= VK_OPEN_ONLY;
-    t[vk3(R_UW, R_OW, R_U)] |= VK_OPEN_ONLY;
-    t[vk3(R_U, R_Y, R_A)] |= VK_OPEN_ONLY;
-    t[vk3(R_U, R_Y, R_U)] |= VK_OPEN_ONLY;
-    t[vk3(R_I, R_EE, R_U)] |= VK_OPEN_ONLY;
-    t[vk3(R_Y, R_EE, R_U)] |= VK_OPEN_ONLY;
-    t
-};
+// Compact classification of all 48 valid Vietnamese vowel nuclei (replaces a 4 KB sparse table).
+#[inline]
+fn vowel_kind(k: u32) -> u8 {
+    match k {
+        R_A | R_EE | R_I | R_Y => VK_OPEN_OR_CLOSED | VK_PALATAL,
+        R_E | R_O | R_OO | R_OW | R_U | R_UW => VK_OPEN_OR_CLOSED,
+        x if x == vk2(R_O, R_A) || x == vk2(R_U, R_EE) || x == vk2(R_U, R_Y) => {
+            VK_OPEN_OR_CLOSED | VK_PALATAL
+        }
+        x if x == vk2(R_O, R_E) => VK_OPEN_OR_CLOSED,
+
+        R_AW | R_AA => VK_CLOSED_ONLY,
+        x if x == vk2(R_I, R_EE)
+            || x == vk2(R_O, R_AW)
+            || x == vk2(R_U, R_AA)
+            || x == vk2(R_U, R_OO)
+            || x == vk2(R_UW, R_OW)
+            || x == vk2(R_Y, R_EE)
+            || x == vk3(R_U, R_Y, R_EE) =>
+        {
+            VK_CLOSED_ONLY
+        }
+
+        x if x == vk2(R_A, R_I)
+            || x == vk2(R_A, R_O)
+            || x == vk2(R_A, R_U)
+            || x == vk2(R_AA, R_U)
+            || x == vk2(R_A, R_Y)
+            || x == vk2(R_AA, R_Y)
+            || x == vk2(R_E, R_O)
+            || x == vk2(R_EE, R_U)
+            || x == vk2(R_I, R_A)
+            || x == vk2(R_I, R_U)
+            || x == vk2(R_O, R_I)
+            || x == vk2(R_OO, R_I)
+            || x == vk2(R_OW, R_I)
+            || x == vk2(R_U, R_A)
+            || x == vk2(R_UW, R_A)
+            || x == vk2(R_U, R_I)
+            || x == vk2(R_UW, R_I)
+            || x == vk2(R_U, R_OW)
+            || x == vk2(R_UW, R_U)
+            || x == vk2(R_Y, R_U)
+            || x == vk3(R_O, R_A, R_I)
+            || x == vk3(R_O, R_A, R_Y)
+            || x == vk3(R_O, R_E, R_O)
+            || x == vk3(R_U, R_AA, R_Y)
+            || x == vk3(R_U, R_OO, R_I)
+            || x == vk3(R_UW, R_OW, R_I)
+            || x == vk3(R_UW, R_OW, R_U)
+            || x == vk3(R_U, R_Y, R_A)
+            || x == vk3(R_U, R_Y, R_U)
+            || x == vk3(R_I, R_EE, R_U)
+            || x == vk3(R_Y, R_EE, R_U) =>
+        {
+            VK_OPEN_ONLY
+        }
+        _ => 0,
+    }
+}
 
 #[inline]
 fn is_open_or_closed_vowel(k: u32) -> bool {
-    (k as usize) < 4096 && (VOWEL_KIND[k as usize] & VK_OPEN_OR_CLOSED) != 0
+    (vowel_kind(k) & VK_OPEN_OR_CLOSED) != 0
 }
 
 #[inline]
 fn is_closed_only_vowel(k: u32) -> bool {
-    (k as usize) < 4096 && (VOWEL_KIND[k as usize] & VK_CLOSED_ONLY) != 0
+    (vowel_kind(k) & VK_CLOSED_ONLY) != 0
 }
 
 #[inline]
 fn is_open_only_vowel(k: u32) -> bool {
-    (k as usize) < 4096 && (VOWEL_KIND[k as usize] & VK_OPEN_ONLY) != 0
+    (vowel_kind(k) & VK_OPEN_ONLY) != 0
 }
 
 #[inline]
 fn is_palatal_final_vowel(k: u32) -> bool {
-    (k as usize) < 4096 && (VOWEL_KIND[k as usize] & VK_PALATAL) != 0
+    (vowel_kind(k) & VK_PALATAL) != 0
 }
 
 fn is_disallowed_after_qu(w: &[VChar], s: usize, len: usize) -> bool {
@@ -978,13 +1013,14 @@ fn apply_stroke(w: &mut Vec<VChar>, key: char) -> bool {
     true
 }
 
-fn normalize(w: &mut [VChar], ns: bool) {
+fn normalize(w: &mut [VChar], ns: bool) -> bool {
     let n = w.len();
     let mut vs = 0;
     let mut ve = 0;
     if !parse(w, &mut vs, &mut ve, true, false) || ve == vs {
-        return;
+        return false;
     }
+    let mut changed = false;
     for i in vs..ve.saturating_sub(1) {
         if w[i].b == 'u'
             && w[i].m == MOD_NONE
@@ -993,20 +1029,29 @@ fn normalize(w: &mut [VChar], ns: bool) {
             && i + 2 < n
         {
             w[i].m = MOD_HORN;
+            changed = true;
         }
     }
     let mut tone = 0u8;
-    for vc in w.iter() {
+    let mut tone_idx = usize::MAX;
+    let mut tone_count = 0usize;
+    for (i, vc) in w.iter().enumerate() {
         if vc.tone != 0 {
             tone = vc.tone;
+            tone_idx = i;
+            tone_count += 1;
         }
     }
     if tone == 0 {
-        return;
+        return changed;
+    }
+    let pos = tone_pos(w, n, vs, ve, ns);
+    if tone_count == 1 && tone_idx == pos {
+        return changed;
     }
     clear_tones(w);
-    let pos = tone_pos(w, n, vs, ve, ns);
     w[pos].tone = tone;
+    true
 }
 
 fn tone_pos(w: &[VChar], n: usize, vs: usize, ve: usize, ns: bool) -> usize {
@@ -1260,54 +1305,53 @@ fn lit(key: char) -> VChar {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn decompose_char(c: char) -> VChar {
-    if (c as u32) < 0x1F00 {
-        let info = CHAR_INFO[c as usize];
-        if info != 0 {
-            if info <= 72 {
-                let idx = (info - 1) as usize;
-                let row = idx / 6;
-                return VChar {
-                    b: ROW_BASE[row],
-                    m: ROW_MOD[row],
-                    tone: (idx % 6) as u8,
-                    up: false,
-                };
-            }
-            if info <= 144 {
-                let idx = (info - 73) as usize;
-                let row = idx / 6;
-                return VChar {
-                    b: ROW_BASE[row],
-                    m: ROW_MOD[row],
-                    tone: (idx % 6) as u8,
-                    up: true,
-                };
-            }
-            return VChar {
-                b: 'd',
-                m: MOD_STROKE,
+    if c.is_ascii() {
+        return if c.is_ascii_uppercase() {
+            VChar {
+                b: c.to_ascii_lowercase(),
+                m: MOD_NONE,
                 tone: 0,
-                up: info == 255,
-            };
-        }
-        if c.is_ascii() {
-            if c.is_ascii_uppercase() {
-                return VChar {
-                    b: c.to_ascii_lowercase(),
-                    m: MOD_NONE,
-                    tone: 0,
-                    up: true,
-                };
+                up: true,
             }
-            return VChar {
+        } else {
+            VChar {
                 b: c,
                 m: MOD_NONE,
                 tone: 0,
                 up: false,
+            }
+        };
+    }
+    let info = char_info(c);
+    if info != 0 {
+        if info <= 72 {
+            let idx = (info - 1) as usize;
+            let row = idx / 6;
+            return VChar {
+                b: ROW_BASE[row],
+                m: ROW_MOD[row],
+                tone: (idx % 6) as u8,
+                up: false,
             };
         }
+        if info <= 144 {
+            let idx = (info - 73) as usize;
+            let row = idx / 6;
+            return VChar {
+                b: ROW_BASE[row],
+                m: ROW_MOD[row],
+                tone: (idx % 6) as u8,
+                up: true,
+            };
+        }
+        return VChar {
+            b: 'd',
+            m: MOD_STROKE,
+            tone: 0,
+            up: info == 255,
+        };
     }
     VChar {
         b: to_lower_invariant(c),

@@ -31,7 +31,7 @@ use crate::ffi::*;
 use crate::hook::Hook;
 use crate::objc::{self, class, msg0, msg1, sel, Id, NIL};
 use crate::state::{self, AppState, Changes};
-use crate::{apps, ax, crash, menu, onboarding, settings, tap, update};
+use crate::{apps, ax, crash, input_source, menu, onboarding, settings, tap, update};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const TAP_RETRY_S: f64 = 2.0;
@@ -229,6 +229,7 @@ fn single_instance() -> bool {
 /// Copies the state's settings into the Hook.
 pub fn apply_to_hook(h: &mut Hook, s: &AppState) {
     h.enabled = s.enabled;
+    h.source_paused = s.flags.conflict_source;
     h.flip_key_mode = s.flip_key_mode;
     h.toggle_hotkey = s.toggle_hotkey;
     h.shortcuts_in_english = s.shortcuts_in_english;
@@ -242,10 +243,42 @@ pub fn apply_to_hook(h: &mut Hook, s: &AppState) {
     h.reset();
 }
 
+/// Reads the active macOS input source and updates the conflict flag so the
+/// Hook pauses cleanly whenever an Apple Vietnamese input source is active.
+pub fn sync_input_source() {
+    let conflict = input_source::current_conflict();
+    state::update(|s| {
+        s.flags.conflict_source = conflict.is_some();
+        s.conflict_source_name = conflict;
+    });
+}
+
+/// If a conflicting Apple Vietnamese input source is currently selected,
+/// switches macOS to ABC / U.S. (or another enabled ASCII layout) and updates
+/// state. Called at start-up (when Vietnamese is on), when the user turns
+/// Vietnamese on, and when the user clicks the menu's conflict status line.
+pub fn switch_away_from_vietnamese_im() {
+    match input_source::switch_to_safe_layout() {
+        Ok(Some(name)) => {
+            if options().verbose {
+                eprintln!("vietype: switched macOS input source away from Vietnamese IM to {}", name);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("vietype: could not switch macOS input source: {}", e);
+        }
+    }
+    sync_input_source();
+}
+
 /// The tap's Ctrl+Shift (or Option+Z) report. Runs inside the tap callback: defer.
 fn on_hotkey_toggle(on: bool) {
     defer(move || {
         state::update(|s| s.set_enabled_by_user(on));
+        if on {
+            switch_away_from_vietnamese_im();
+        }
     });
 }
 
@@ -296,8 +329,10 @@ fn try_start_tap() {
     });
 }
 
-/// Every second: tap health, runtime Accessibility revocation, and secure input.
+/// Every second: tap health, runtime Accessibility revocation, secure input,
+/// and input-source fallback check.
 fn tick() {
+    sync_input_source();
     if !tap::is_running() {
         return;
     }
@@ -343,11 +378,29 @@ fn tick() {
 
 // ---------------------------------------------------------------- run
 
+pub fn load_lang_model() -> Result<LangModel, String> {
+    #[cfg(feature = "external-lang-data")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let res = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("Resources").join("lang-data.bin.gz"))
+            .ok_or_else(|| "missing bundle Resources path".to_string())?;
+        let bytes = std::fs::read(&res).map_err(|e| format!("{}: {}", res.display(), e))?;
+        LangModel::from_gzip_bytes(&bytes)
+    }
+    #[cfg(not(feature = "external-lang-data"))]
+    {
+        LangModel::from_resource()
+    }
+}
+
 fn load_model(o: &Options) -> bool {
     if !o.with_model {
         return true;
     }
-    match LangModel::from_resource() {
+    match load_lang_model() {
         Ok(m) => {
             MODEL.with(|c| *c.borrow_mut() = Some(Arc::new(m)));
             true
@@ -393,6 +446,13 @@ pub fn run(o: Options) -> i32 {
         }
         if ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS | Changes::ENGLISH_WORDS) {
             tap::with_hook(|h| apply_to_hook(h, s));
+        } else if ch.has(Changes::FLAGS) {
+            tap::with_hook(|h| {
+                if h.source_paused != s.flags.conflict_source {
+                    h.source_paused = s.flags.conflict_source;
+                    h.reset();
+                }
+            });
         }
     });
 
@@ -411,6 +471,13 @@ pub fn run(o: Options) -> i32 {
             }
         }
     });
+
+    if !o.dev && state::with(|s| s.enabled) {
+        switch_away_from_vietnamese_im();
+    } else {
+        sync_input_source();
+    }
+    input_source::start_watching(sync_input_source);
 
     try_start_tap();
     if !tap::is_running() {

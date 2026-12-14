@@ -44,6 +44,10 @@ pub struct Flags {
     /// a stuck app); its name is `AppState::secure_input_app`. 0: none.
     /// vietype cannot see keys while it lasts.
     pub secure_input_pid: i32,
+    /// A conflicting macOS Vietnamese input source (e.g. Apple Telex or VNI)
+    /// is selected right now: the Hook pauses so the two never fight, and
+    /// the menu offers a one-click switch back to ABC.
+    pub conflict_source: bool,
 }
 
 /// Seconds of continuous secure input before `secure_input_stuck`.
@@ -82,6 +86,9 @@ pub struct AppState {
     /// "Terminal", "loginwindow"); set and cleared with it, so a FLAGS
     /// change covers it.
     pub secure_input_app: Option<String>,
+    /// Name of the active conflicting macOS Vietnamese input source ("Telex",
+    /// "Simple Telex", "VNI", etc.), if any.
+    pub conflict_source_name: Option<String>,
 }
 
 impl Default for AppState {
@@ -104,6 +111,7 @@ impl Default for AppState {
             current_app: None,
             flags: Flags::default(),
             secure_input_app: None,
+            conflict_source_name: None,
         }
     }
 }
@@ -197,7 +205,7 @@ pub fn diff(a: &AppState, b: &AppState) -> Changes {
     if a.current_app != b.current_app {
         c |= Changes::CURRENT_APP;
     }
-    if a.flags != b.flags {
+    if a.flags != b.flags || a.conflict_source_name != b.conflict_source_name {
         c |= Changes::FLAGS;
     }
     c
@@ -340,6 +348,14 @@ mod tests {
         assert_eq!(diff(&a, &w), Changes::ENGLISH_WORDS);
         assert!(Changes::SAVED.has(Changes::ENGLISH_WORDS));
         assert!(!Changes::SAVED.has(Changes::CURRENT_APP));
+        let mut cf = a.clone();
+        cf.flags.conflict_source = true;
+        cf.conflict_source_name = Some("Telex".into());
+        assert_eq!(diff(&a, &cf), Changes::FLAGS);
+        assert!(!Changes::SAVED.has(Changes::FLAGS));
+        let mut cf2 = cf.clone();
+        cf2.conflict_source_name = Some("VNI".into());
+        assert_eq!(diff(&cf, &cf2), Changes::FLAGS);
     }
 
     #[test]

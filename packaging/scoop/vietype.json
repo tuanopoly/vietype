@@ -1,12 +1,12 @@
 {
-    "version": "0.9.0",
+    "version": "0.9.1",
     "description": "Vietnamese typing for Windows (Telex and VNI) that tells English from Vietnamese on its own.",
     "homepage": "https://github.com/tuanopoly/vietype",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/tuanopoly/vietype/releases/download/v0.9.0/vietype-v0.9.0.zip",
-            "hash": "ba476c18fc9f16f33bb0dbdf84f45951e6a62b62e5aa23142970fa52138f3ec7"
+            "url": "https://github.com/tuanopoly/vietype/releases/download/v0.9.1/vietype-v0.9.1.zip",
+            "hash": "bc6829dd2eebb72d0290eba866466865524ff69535590e8958d06a7a82cb1ec6"
         }
     },
     "bin": "vietype.exe",

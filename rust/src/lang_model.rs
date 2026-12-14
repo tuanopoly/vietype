@@ -2,9 +2,10 @@
 // LangModel holds word frequencies (Zipf values from wordfreq, CC BY-SA 4.0).
 // LangContext tracks whether the line being typed is English or Vietnamese.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
+use std::mem::MaybeUninit;
+use std::sync::LazyLock;
 
 use crate::engine::{self, to_lower_invariant};
 
@@ -25,17 +26,68 @@ const V2_BLOCK_SIZE: usize = 1 << V2_BLOCK_SHIFT;
 
 const CHAT_Z: [&str; 4] = ["v", "d", "gi", "g"];
 
+#[cfg(not(feature = "external-lang-data"))]
 const EMBEDDED_LANG_DATA: &[u8] = include_bytes!("../../assets/lang-data.bin.gz");
 
-thread_local! {
-    static LOOKUP_BUF: RefCell<[u8; MAX_KEY_BYTES + 1]> = const { RefCell::new([0u8; MAX_KEY_BYTES + 1]) };
+// Stack-backed lowercase UTF-8 key buffer. Uses MaybeUninit so unused bytes are
+// never zeroed on entry; Drop scrubs only the written prefix `0..len`.
+struct StackKeyBuf {
+    buf: [MaybeUninit<u8>; MAX_KEY_BYTES + 1],
+    len: usize,
 }
 
-pub fn scrub() {
-    LOOKUP_BUF.with(|cell| {
-        cell.borrow_mut().fill(0);
-    });
+impl StackKeyBuf {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            buf: [const { MaybeUninit::uninit() }; MAX_KEY_BYTES + 1],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn write_lower(&mut self, start: usize, s: &[char]) -> Option<usize> {
+        let n = encode_lower_utf8_uninit(s, &mut self.buf[start..MAX_KEY_BYTES])?;
+        let total = start + n;
+        if total > self.len {
+            self.len = total;
+        }
+        Some(n)
+    }
+
+    #[inline(always)]
+    fn write_prefix(&mut self, prefix: &[u8]) {
+        for (slot, &b) in self.buf[..prefix.len()].iter_mut().zip(prefix.iter()) {
+            slot.write(b);
+        }
+        if prefix.len() > self.len {
+            self.len = prefix.len();
+        }
+    }
+
+    #[inline(always)]
+    fn slice(&self, n: usize) -> &[u8] {
+        // SAFETY: callers only pass n <= self.len where 0..self.len are initialized.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, n) }
+    }
 }
+
+impl Drop for StackKeyBuf {
+    #[inline(always)]
+    fn drop(&mut self) {
+        for slot in &mut self.buf[..self.len] {
+            slot.write(0);
+        }
+    }
+}
+
+#[inline(always)]
+pub fn scrub() {}
+
+const HT_EMPTY: u32 = u32::MAX;
+const HT_ID_BITS: u32 = 18;
+const HT_ID_MASK: u32 = (1 << HT_ID_BITS) - 1;
+const HT_TAG_MASK: u32 = (1 << (32 - HT_ID_BITS)) - 1;
 
 enum Storage {
     Dict {
@@ -46,18 +98,19 @@ enum Storage {
     V2 {
         data: Vec<u8>,
         en_count: usize,
-        vi_count: usize,
         en_lo_off: usize,
         en_hi_off: usize,
         vi_lo_off: usize,
         vi_hi_off: usize,
-        en_blocks: Vec<usize>,
-        vi_blocks: Vec<usize>,
-        en_first: [usize; 257],
-        vi_first: [usize; 257],
+        en_blocks: Vec<u32>,
+        en_ht: Vec<u32>,
+        vi_keys: Vec<u8>,
+        vi_key_off: Vec<u32>,
+        vi_ht: Vec<u32>,
         en_pal: Vec<f32>,
         vi_pal: Vec<f32>,
-        pairs: Vec<u32>,
+        pair_off: Vec<u32>,
+        pair_id2: Vec<u16>,
     },
 }
 
@@ -122,6 +175,7 @@ impl LangModel {
         Ok(Self::from_dicts(en, vi, pairs))
     }
 
+    #[cfg(not(feature = "external-lang-data"))]
     pub fn from_resource() -> Result<Self, String> {
         let raw = tiny_gzip_decompress(EMBEDDED_LANG_DATA, MAX_POOL_BYTES)?;
         Self::read_binary_v2(raw)
@@ -197,11 +251,11 @@ impl LangModel {
         let vi_pal = read_floats(&data, &mut pos, vi_pal_count)?;
 
         let en_pool_off = pos;
-        let (en_blocks, en_first) = index_front_coded_pool(&data, en_pool_off, en_pool_len, en_count)?;
+        let (en_blocks, en_ht) = index_front_coded_en(&data, en_pool_off, en_pool_len, en_count)?;
         pos += en_pool_len;
 
         let vi_pool_off = pos;
-        let (vi_blocks, vi_first) = index_front_coded_pool(&data, vi_pool_off, vi_pool_len, vi_count)?;
+        let (vi_keys, vi_key_off, vi_ht) = unpack_vi_pool(&data, vi_pool_off, vi_pool_len, vi_count)?;
         pos += vi_pool_len;
 
         let en_lo_off = pos;
@@ -212,6 +266,7 @@ impl LangModel {
         pos += vi_count;
         let vi_hi_off = pos;
         pos += vi_count;
+        let keep_data_end = pos;
 
         for i in 0..en_count {
             let idx = (data[en_lo_off + i] as usize) | ((data[en_hi_off + i] as usize) << 8);
@@ -226,8 +281,10 @@ impl LangModel {
             }
         }
 
-        let mut pairs = Vec::with_capacity(pair_count);
+        let mut pair_id2 = Vec::with_capacity(pair_count);
+        let mut pair_off = vec![0u32; vi_count + 1];
         let mut prev = 0u32;
+        let mut cur_id1 = 0usize;
         for i in 0..pair_count {
             let mut delta = 0u32;
             let mut shift = 0u32;
@@ -250,32 +307,48 @@ impl LangModel {
                 return Err("Duplicate or unsorted pair.".to_string());
             }
             let val = prev.checked_add(delta).ok_or_else(|| "Pair value overflow.".to_string())?;
-            if ((val >> 16) as usize) >= vi_count || ((val & 0xFFFF) as usize) >= vi_count {
+            let id1 = (val >> 16) as usize;
+            let id2 = (val & 0xFFFF) as usize;
+            if id1 >= vi_count || id2 >= vi_count {
                 return Err("Pair references invalid token id.".to_string());
             }
-            pairs.push(val);
+            while cur_id1 <= id1 {
+                pair_off[cur_id1] = i as u32;
+                cur_id1 += 1;
+            }
+            pair_id2.push(id2 as u16);
             prev = val;
+        }
+        while cur_id1 <= vi_count {
+            pair_off[cur_id1] = pair_count as u32;
+            cur_id1 += 1;
         }
         if pos != data.len() {
             return Err("Trailing data in VTL2 table.".to_string());
         }
 
+        // Drop the unpacked pair_deltas tail to save RAM.
+        let mut data = data;
+        data.truncate(keep_data_end);
+        data.shrink_to_fit();
+
         Ok(Self {
             storage: Storage::V2 {
                 data,
                 en_count,
-                vi_count,
                 en_lo_off,
                 en_hi_off,
                 vi_lo_off,
                 vi_hi_off,
                 en_blocks,
-                vi_blocks,
-                en_first,
-                vi_first,
+                en_ht,
+                vi_keys,
+                vi_key_off,
+                vi_ht,
                 en_pal,
                 vi_pal,
-                pairs,
+                pair_off,
+                pair_id2,
             },
         })
     }
@@ -292,34 +365,32 @@ impl LangModel {
         }
         match &self.storage {
             Storage::V2 {
-                data,
-                vi_count,
-                vi_blocks,
-                vi_first,
-                pairs,
+                vi_keys,
+                vi_key_off,
+                vi_ht,
+                pair_off,
+                pair_id2,
                 ..
             } => {
-                if pairs.is_empty() || first.len() > MAX_KEY_BYTES || second.len() > MAX_KEY_BYTES {
+                if pair_id2.is_empty() || first.len() > MAX_KEY_BYTES || second.len() > MAX_KEY_BYTES {
                     return false;
                 }
-                LOOKUP_BUF.with(|cell| {
-                    let mut buf = cell.borrow_mut();
-                    let Some(l1) = encode_lower_utf8(first, &mut buf[..MAX_KEY_BYTES]) else {
-                        return false;
-                    };
-                    let id1 = find_key_v2(data, vi_blocks, vi_first, *vi_count, &buf[..l1]);
-                    if id1 < 0 {
-                        return false;
-                    }
-                    let Some(l2) = encode_lower_utf8(second, &mut buf[..MAX_KEY_BYTES]) else {
-                        return false;
-                    };
-                    let id2 = find_key_v2(data, vi_blocks, vi_first, *vi_count, &buf[..l2]);
-                    if id2 < 0 {
-                        return false;
-                    }
-                    contains_pair_v2(pairs, id1 as u32, id2 as u32)
-                })
+                let mut kb = StackKeyBuf::new();
+                let Some(l1) = kb.write_lower(0, first) else {
+                    return false;
+                };
+                let id1 = find_vi_flat(vi_keys, vi_key_off, vi_ht, kb.slice(l1));
+                if id1 < 0 {
+                    return false;
+                }
+                let Some(l2) = kb.write_lower(0, second) else {
+                    return false;
+                };
+                let id2 = find_vi_flat(vi_keys, vi_key_off, vi_ht, kb.slice(l2));
+                if id2 < 0 {
+                    return false;
+                }
+                contains_pair_v2(pair_off, pair_id2, id1 as usize, id2 as u16)
             }
             Storage::Dict { pairs, .. } => {
                 let mut key = String::with_capacity(first.len() + second.len() + 1);
@@ -338,22 +409,19 @@ impl LangModel {
     pub fn find_vi_id(&self, word: &[char]) -> i32 {
         match &self.storage {
             Storage::V2 {
-                data,
-                vi_count,
-                vi_blocks,
-                vi_first,
+                vi_keys,
+                vi_key_off,
+                vi_ht,
                 ..
             } => {
                 if word.is_empty() || word.len() > MAX_KEY_BYTES {
                     return -1;
                 }
-                LOOKUP_BUF.with(|cell| {
-                    let mut buf = cell.borrow_mut();
-                    let Some(len) = encode_lower_utf8(word, &mut buf[..MAX_KEY_BYTES]) else {
-                        return -1;
-                    };
-                    find_key_v2(data, vi_blocks, vi_first, *vi_count, &buf[..len])
-                })
+                let mut kb = StackKeyBuf::new();
+                let Some(len) = kb.write_lower(0, word) else {
+                    return -1;
+                };
+                find_vi_flat(vi_keys, vi_key_off, vi_ht, kb.slice(len))
             }
             Storage::Dict { .. } => -2,
         }
@@ -370,8 +438,10 @@ impl LangModel {
             return false;
         }
         match &self.storage {
-            Storage::V2 { pairs, .. } => {
-                if pairs.is_empty() {
+            Storage::V2 {
+                pair_off, pair_id2, ..
+            } => {
+                if pair_id2.is_empty() {
                     return false;
                 }
                 if *first_id == -2 {
@@ -386,7 +456,7 @@ impl LangModel {
                 if *second_id < 0 {
                     return false;
                 }
-                contains_pair_v2(pairs, *first_id as u32, *second_id as u32)
+                contains_pair_v2(pair_off, pair_id2, *first_id as usize, *second_id as u16)
             }
             Storage::Dict { .. } => self.is_pair(first, second),
         }
@@ -401,29 +471,27 @@ impl LangModel {
                 en_lo_off,
                 en_hi_off,
                 en_blocks,
-                en_first,
+                en_ht,
                 en_pal,
                 ..
             } => {
                 if word.len() > MAX_KEY_BYTES {
                     return None;
                 }
-                LOOKUP_BUF.with(|cell| {
-                    let mut buf = cell.borrow_mut();
-                    let len = encode_lower_utf8(word, &mut buf[..MAX_KEY_BYTES])?;
-                    let id = find_key_v2(data, en_blocks, en_first, *en_count, &buf[..len]);
-                    if id < 0 {
-                        return None;
-                    }
-                    let id = id as usize;
-                    let pal_idx = (data[en_lo_off + id] as usize) | ((data[en_hi_off + id] as usize) << 8);
-                    let z = en_pal[pal_idx];
-                    if utf16_len > 2 || (z as f64) >= SHORT_WORD_MIN {
-                        Some(z)
-                    } else {
-                        None
-                    }
-                })
+                let mut kb = StackKeyBuf::new();
+                let len = kb.write_lower(0, word)?;
+                let id = find_en_v2(data, en_blocks, en_ht, *en_count, kb.slice(len));
+                if id < 0 {
+                    return None;
+                }
+                let id = id as usize;
+                let pal_idx = (data[en_lo_off + id] as usize) | ((data[en_hi_off + id] as usize) << 8);
+                let z = en_pal[pal_idx];
+                if utf16_len > 2 || (z as f64) >= SHORT_WORD_MIN {
+                    Some(z)
+                } else {
+                    None
+                }
             }
             Storage::Dict { en, .. } => {
                 let low: String = word.iter().copied().map(to_lower_invariant).collect();
@@ -441,31 +509,29 @@ impl LangModel {
         match &self.storage {
             Storage::V2 {
                 data,
-                vi_count,
                 vi_lo_off,
                 vi_hi_off,
-                vi_blocks,
-                vi_first,
+                vi_keys,
+                vi_key_off,
+                vi_ht,
                 vi_pal,
                 ..
             } => {
                 if word.len() > MAX_KEY_BYTES {
                     return None;
                 }
-                LOOKUP_BUF.with(|cell| {
-                    let mut buf = cell.borrow_mut();
-                    let len = encode_lower_utf8(word, &mut buf[..MAX_KEY_BYTES])?;
-                    let id = find_key_v2(data, vi_blocks, vi_first, *vi_count, &buf[..len]);
-                    if id < 0 {
-                        return None;
-                    }
-                    let id = id as usize;
-                    let pal_idx = (data[vi_lo_off + id] as usize) | ((data[vi_hi_off + id] as usize) << 8);
-                    if pal_idx == 0xFFFF {
-                        return None;
-                    }
-                    Some(vi_pal[pal_idx])
-                })
+                let mut kb = StackKeyBuf::new();
+                let len = kb.write_lower(0, word)?;
+                let id = find_vi_flat(vi_keys, vi_key_off, vi_ht, kb.slice(len));
+                if id < 0 {
+                    return None;
+                }
+                let id = id as usize;
+                let pal_idx = (data[vi_lo_off + id] as usize) | ((data[vi_hi_off + id] as usize) << 8);
+                if pal_idx == 0xFFFF {
+                    return None;
+                }
+                Some(vi_pal[pal_idx])
             }
             Storage::Dict { vi, .. } => {
                 let low: String = word.iter().copied().map(to_lower_invariant).collect();
@@ -478,11 +544,11 @@ impl LangModel {
         match &self.storage {
             Storage::V2 {
                 data,
-                vi_count,
                 vi_lo_off,
                 vi_hi_off,
-                vi_blocks,
-                vi_first,
+                vi_keys,
+                vi_key_off,
+                vi_ht,
                 vi_pal,
                 ..
             } => {
@@ -490,21 +556,19 @@ impl LangModel {
                 if p_len + rest.len() > MAX_KEY_BYTES {
                     return None;
                 }
-                LOOKUP_BUF.with(|cell| {
-                    let mut buf = cell.borrow_mut();
-                    buf[..p_len].copy_from_slice(prefix.as_bytes());
-                    let len = encode_lower_utf8(rest, &mut buf[p_len..MAX_KEY_BYTES])?;
-                    let id = find_key_v2(data, vi_blocks, vi_first, *vi_count, &buf[..p_len + len]);
-                    if id < 0 {
-                        return None;
-                    }
-                    let id = id as usize;
-                    let pal_idx = (data[vi_lo_off + id] as usize) | ((data[vi_hi_off + id] as usize) << 8);
-                    if pal_idx == 0xFFFF {
-                        return None;
-                    }
-                    Some(vi_pal[pal_idx])
-                })
+                let mut kb = StackKeyBuf::new();
+                kb.write_prefix(prefix.as_bytes());
+                let len = kb.write_lower(p_len, rest)?;
+                let id = find_vi_flat(vi_keys, vi_key_off, vi_ht, kb.slice(p_len + len));
+                if id < 0 {
+                    return None;
+                }
+                let id = id as usize;
+                let pal_idx = (data[vi_lo_off + id] as usize) | ((data[vi_hi_off + id] as usize) << 8);
+                if pal_idx == 0xFFFF {
+                    return None;
+                }
+                Some(vi_pal[pal_idx])
             }
             Storage::Dict { vi, .. } => {
                 let mut key = String::with_capacity(prefix.len() + rest.len() * 2);
@@ -655,44 +719,82 @@ fn read_floats(data: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f32>, S
     Ok(res)
 }
 
-fn index_front_coded_pool(
+#[inline(always)]
+fn hash_bytes(q: &[u8]) -> u64 {
+    let mut h: u64 = 0x517c_c1b7_2722_0a95 ^ (q.len() as u64);
+    let mut i = 0usize;
+    let len = q.len();
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(q[i..i + 8].try_into().unwrap());
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 8;
+    }
+    if i + 4 <= len {
+        let w = u32::from_le_bytes(q[i..i + 4].try_into().unwrap()) as u64;
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 4;
+    }
+    if i < len {
+        let mut tail = 0u64;
+        let mut shift = 0u32;
+        while i < len {
+            tail |= (q[i] as u64) << shift;
+            shift += 8;
+            i += 1;
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+}
+
+#[inline]
+fn ht_insert(ht: &mut [u32], id: usize, key: &[u8]) {
+    let h = hash_bytes(key);
+    let tag = ((h >> 32) as u32) & HT_TAG_MASK;
+    let entry = (tag << HT_ID_BITS) | (id as u32);
+    let mask = ht.len() - 1;
+    let mut slot = (h as usize) & mask;
+    while ht[slot] != HT_EMPTY {
+        slot = (slot + 1) & mask;
+    }
+    ht[slot] = entry;
+}
+
+fn walk_front_coded_pool(
     data: &[u8],
     pool_off: usize,
     pool_len: usize,
     count: usize,
-) -> Result<(Vec<usize>, [usize; 257]), String> {
-    let mut first_byte = [0usize; 257];
+    mut on_entry: impl FnMut(usize, Option<u32>, &[u8]),
+) -> Result<(), String> {
     if count == 0 {
-        if pool_len != 0 {
-            return Err("Non-empty pool for zero entries.".to_string());
-        }
-        return Ok((Vec::new(), first_byte));
+        return if pool_len == 0 {
+            Ok(())
+        } else {
+            Err("Non-empty pool for zero entries.".to_string())
+        };
     }
-    let num_blocks = (count + V2_BLOCK_SIZE - 1) >> V2_BLOCK_SHIFT;
-    let mut blocks = vec![0usize; num_blocks];
+    let mut key_buf = [0u8; MAX_KEY_BYTES];
     let mut p = pool_off;
     let end = pool_off + pool_len;
     let mut prev_len = 0usize;
-    let mut cur_first = 0usize;
     for i in 0..count {
-        if (i & (V2_BLOCK_SIZE - 1)) == 0 {
+        let (blk_off, cur_len) = if (i & (V2_BLOCK_SIZE - 1)) == 0 {
             if p >= end {
                 return Err("VTL2 pool truncated at block head.".to_string());
             }
-            let blk = i >> V2_BLOCK_SHIFT;
-            blocks[blk] = p;
+            let head = p as u32;
             let len = data[p] as usize;
             p += 1;
             if len > end - p {
                 return Err("VTL2 block head exceeds pool.".to_string());
             }
-            let fb = if len > 0 { data[p] as usize } else { 0 };
-            while cur_first <= fb {
-                first_byte[cur_first] = blk;
-                cur_first += 1;
-            }
+            key_buf[..len].copy_from_slice(&data[p..p + len]);
             p += len;
-            prev_len = len;
+            (Some(head), len)
         } else {
             if p + 2 > end {
                 return Err("VTL2 pool truncated at entry.".to_string());
@@ -703,137 +805,203 @@ fn index_front_coded_pool(
             if shared > prev_len || shared + suff_len > MAX_KEY_BYTES || suff_len > end - p {
                 return Err("Invalid VTL2 front-coded entry.".to_string());
             }
+            key_buf[shared..shared + suff_len].copy_from_slice(&data[p..p + suff_len]);
             p += suff_len;
-            prev_len = shared + suff_len;
-        }
-    }
-    while cur_first <= 256 {
-        first_byte[cur_first] = num_blocks;
-        cur_first += 1;
+            (None, shared + suff_len)
+        };
+        on_entry(i, blk_off, &key_buf[..cur_len]);
+        prev_len = cur_len;
     }
     if p != end {
         return Err("VTL2 pool length mismatch.".to_string());
     }
-    Ok((blocks, first_byte))
+    Ok(())
 }
 
-fn find_key_v2(
+fn index_front_coded_en(
     data: &[u8],
-    blocks: &[usize],
-    first_byte: &[usize; 257],
-    total_count: usize,
-    q: &[u8],
-) -> i32 {
-    if total_count == 0 {
+    pool_off: usize,
+    pool_len: usize,
+    count: usize,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    if count == 0 {
+        walk_front_coded_pool(data, pool_off, pool_len, 0, |_, _, _| {})?;
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if count >= (HT_ID_MASK as usize) {
+        return Err("Too many English entries for compact index.".to_string());
+    }
+    let num_blocks = (count + V2_BLOCK_SIZE - 1) >> V2_BLOCK_SHIFT;
+    let mut blocks = vec![0u32; num_blocks];
+    let mut cap = 16usize;
+    let min_cap = count + (count / 3) + 1;
+    while cap < min_cap {
+        cap <<= 1;
+    }
+    let mut ht = vec![HT_EMPTY; cap];
+    walk_front_coded_pool(data, pool_off, pool_len, count, |i, blk_off, key| {
+        if let Some(off) = blk_off {
+            blocks[i >> V2_BLOCK_SHIFT] = off;
+        }
+        ht_insert(&mut ht, i, key);
+    })?;
+    Ok((blocks, ht))
+}
+
+fn unpack_vi_pool(
+    data: &[u8],
+    pool_off: usize,
+    pool_len: usize,
+    count: usize,
+) -> Result<(Vec<u8>, Vec<u32>, Vec<u32>), String> {
+    if count == 0 {
+        walk_front_coded_pool(data, pool_off, pool_len, 0, |_, _, _| {})?;
+        return Ok((Vec::new(), vec![0], Vec::new()));
+    }
+    let mut keys = Vec::with_capacity(pool_len * 2);
+    let mut off = Vec::with_capacity(count + 1);
+    let mut cap = 16usize;
+    let min_cap = count * 2 + 1;
+    while cap < min_cap {
+        cap <<= 1;
+    }
+    let mut ht = vec![HT_EMPTY; cap];
+    walk_front_coded_pool(data, pool_off, pool_len, count, |i, _, key| {
+        off.push(keys.len() as u32);
+        keys.extend_from_slice(key);
+        ht_insert(&mut ht, i, key);
+    })?;
+    off.push(keys.len() as u32);
+    Ok((keys, off, ht))
+}
+
+#[inline]
+fn find_vi_flat(keys: &[u8], off: &[u32], ht: &[u32], q: &[u8]) -> i32 {
+    if ht.is_empty() {
         return -1;
     }
-    let fb = if !q.is_empty() { q[0] as usize } else { 0 };
-    let mut lo = first_byte[fb] as isize;
-    if lo > 0 {
-        lo -= 1;
-    }
-    let mut hi = (first_byte[fb + 1] as isize) - 1;
-    if hi < lo {
-        hi = lo;
-    }
-    if hi >= blocks.len() as isize {
-        hi = (blocks.len() as isize) - 1;
-    }
-
-    let mut blk: isize = -1;
-    while lo <= hi {
-        let mid = (lo + hi) >> 1;
-        let off = blocks[mid as usize];
-        let a_len = data[off] as usize;
-        let cmp = data[off + 1..off + 1 + a_len].cmp(q);
-        match cmp {
-            std::cmp::Ordering::Equal => return (mid << V2_BLOCK_SHIFT) as i32,
-            std::cmp::Ordering::Less => {
-                blk = mid;
-                lo = mid + 1;
-            }
-            std::cmp::Ordering::Greater => {
-                hi = mid - 1;
+    let h = hash_bytes(q);
+    let mask = ht.len() - 1;
+    let want_tag = (((h >> 32) as u32) & HT_TAG_MASK) << HT_ID_BITS;
+    let mut slot = (h as usize) & mask;
+    loop {
+        let entry = ht[slot];
+        if entry == HT_EMPTY {
+            return -1;
+        }
+        if (entry & !HT_ID_MASK) == want_tag {
+            let id = (entry & HT_ID_MASK) as usize;
+            let s = off[id] as usize;
+            let e = off[id + 1] as usize;
+            if &keys[s..e] == q {
+                return id as i32;
             }
         }
+        slot = (slot + 1) & mask;
     }
-    if blk < 0 {
-        return -1;
-    }
+}
 
-    let blk = blk as usize;
-    let base_idx = blk << V2_BLOCK_SHIFT;
-    let count_in_blk = (total_count - base_idx).min(V2_BLOCK_SIZE);
-
-    let mut p = blocks[blk];
+#[inline]
+fn verify_key_v2(data: &[u8], blocks: &[u32], id: usize, q: &[u8]) -> bool {
+    let blk = id >> V2_BLOCK_SHIFT;
+    let k = id & (V2_BLOCK_SIZE - 1);
+    let mut p = blocks[blk] as usize;
     let e0_len = data[p] as usize;
     p += 1;
-    let mut common = 0usize;
-    let min0 = e0_len.min(q.len());
-    while common < min0 && data[p + common] == q[common] {
-        common += 1;
+    if k == 0 {
+        return e0_len == q.len() && &data[p..p + e0_len] == q;
     }
+    let mut buf = [const { MaybeUninit::<u8>::uninit() }; MAX_KEY_BYTES];
+    // SAFETY: MaybeUninit<u8> has the same layout as u8.
+    let dst = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, MAX_KEY_BYTES) };
+    dst[..e0_len].copy_from_slice(&data[p..p + e0_len]);
     p += e0_len;
-
-    for k in 1..count_in_blk {
+    let mut cur_len = e0_len;
+    for _ in 1..=k {
         let shared = data[p] as usize;
         let suff_len = data[p + 1] as usize;
         p += 2;
-        if shared > common {
-            p += suff_len;
-            continue;
-        }
-        if shared < common {
+        dst[shared..shared + suff_len].copy_from_slice(&data[p..p + suff_len]);
+        p += suff_len;
+        cur_len = shared + suff_len;
+    }
+    cur_len == q.len() && &dst[..cur_len] == q
+}
+
+#[inline]
+fn find_en_v2(data: &[u8], blocks: &[u32], ht: &[u32], total_count: usize, q: &[u8]) -> i32 {
+    if total_count == 0 || ht.is_empty() {
+        return -1;
+    }
+    let h = hash_bytes(q);
+    let mask = ht.len() - 1;
+    let want_tag = (((h >> 32) as u32) & HT_TAG_MASK) << HT_ID_BITS;
+    let mut slot = (h as usize) & mask;
+    loop {
+        let entry = ht[slot];
+        if entry == HT_EMPTY {
             return -1;
         }
-
-        let rem_q = q.len() - common;
-        let min_s = suff_len.min(rem_q);
-        let mut j = 0usize;
-        while j < min_s && data[p + j] == q[common + j] {
-            j += 1;
+        if (entry & !HT_ID_MASK) == want_tag {
+            let id = (entry & HT_ID_MASK) as usize;
+            if verify_key_v2(data, blocks, id, q) {
+                return id as i32;
+            }
         }
-        if j == min_s {
-            if suff_len == rem_q {
-                return (base_idx + k) as i32;
-            }
-            if suff_len > rem_q {
-                return -1;
-            }
-            common += suff_len;
-        } else {
-            if data[p + j] > q[common + j] {
-                return -1;
-            }
-            common += j;
-        }
-        p += suff_len;
+        slot = (slot + 1) & mask;
     }
-    -1
 }
 
-fn contains_pair_v2(pairs: &[u32], id1: u32, id2: u32) -> bool {
-    let target = (id1 << 16) | id2;
-    pairs.binary_search(&target).is_ok()
+#[inline]
+fn contains_pair_v2(pair_off: &[u32], pair_id2: &[u16], id1: usize, id2: u16) -> bool {
+    let start = pair_off[id1] as usize;
+    let end = pair_off[id1 + 1] as usize;
+    let slice = &pair_id2[start..end];
+    if slice.len() <= 16 {
+        for &v in slice {
+            if v == id2 {
+                return true;
+            }
+            if v > id2 {
+                return false;
+            }
+        }
+        false
+    } else {
+        slice.binary_search(&id2).is_ok()
+    }
 }
 
-fn encode_lower_utf8(s: &[char], dst: &mut [u8]) -> Option<usize> {
+#[inline]
+fn encode_lower_utf8_uninit(s: &[char], dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
     let mut p = 0usize;
     let max_end = dst.len();
     for &c in s {
+        if c.is_ascii() {
+            if p >= max_end {
+                return None;
+            }
+            dst[p].write(c.to_ascii_lowercase() as u8);
+            p += 1;
+            continue;
+        }
         let lc = to_lower_invariant(c);
         let needed = lc.len_utf8();
         if p + needed > max_end {
             return None;
         }
-        lc.encode_utf8(&mut dst[p..p + needed]);
+        let mut tmp = [0u8; 4];
+        let enc = lc.encode_utf8(&mut tmp);
+        for (slot, &b) in dst[p..p + needed].iter_mut().zip(enc.as_bytes()) {
+            slot.write(b);
+        }
         p += needed;
     }
     Some(p)
 }
 
 // Pure-Rust RFC-1952 (GZip) + RFC-1951 (Deflate) decompressor, zero external crates.
-const FAST_BITS: usize = 9;
+const FAST_BITS: usize = 10;
 const FAST_MASK: usize = (1 << FAST_BITS) - 1;
 
 const LEN_BASE: [usize; 29] = [
@@ -934,7 +1102,7 @@ fn reverse_bits(mut v: usize, bits: usize) -> usize {
 struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
-    bit_buf: u32,
+    bit_buf: u64,
     bit_count: u32,
 }
 
@@ -960,24 +1128,24 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
     fn ensure_bits(&mut self, n: u32) -> Result<(), String> {
-        while self.bit_count < n {
-            if self.pos >= self.data.len() {
+        if self.bit_count < n {
+            self.refill();
+            if self.bit_count < n {
                 return Err("Unexpected end of gzip stream.".to_string());
             }
-            self.bit_buf |= (self.data[self.pos] as u32) << self.bit_count;
-            self.pos += 1;
-            self.bit_count += 8;
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, n: u32) -> Result<u32, String> {
         if n == 0 {
             return Ok(0);
         }
         self.ensure_bits(n)?;
-        let v = self.bit_buf & ((1u32 << n) - 1);
+        let v = (self.bit_buf as u32) & ((1u32 << n) - 1);
         self.bit_buf >>= n;
         self.bit_count -= n;
         Ok(v)
@@ -1005,14 +1173,24 @@ impl<'a> BitReader<'a> {
         Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
     }
 
+    #[inline(always)]
     fn refill(&mut self) {
-        while self.bit_count <= 24 && self.pos < self.data.len() {
-            self.bit_buf |= (self.data[self.pos] as u32) << self.bit_count;
-            self.pos += 1;
-            self.bit_count += 8;
+        if self.pos + 8 <= self.data.len() {
+            let chunk = u64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+            self.bit_buf |= chunk << self.bit_count;
+            let bytes = ((63 - self.bit_count) >> 3) as usize;
+            self.pos += bytes;
+            self.bit_count += (bytes as u32) << 3;
+        } else {
+            while self.bit_count <= 56 && self.pos < self.data.len() {
+                self.bit_buf |= (self.data[self.pos] as u64) << self.bit_count;
+                self.pos += 1;
+                self.bit_count += 8;
+            }
         }
     }
 
+    #[inline(always)]
     fn decode(&mut self, t: &HuffTable) -> Result<i32, String> {
         if self.bit_count < 15 {
             self.refill();
@@ -1236,16 +1414,12 @@ pub fn tiny_gzip_decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>, St
 
 fn compute_crc32(data: &[u8]) -> u32 {
     let mut tab = [0u32; 256];
-    for i in 0..256u32 {
-        let mut c = i;
+    for (i, slot) in tab.iter_mut().enumerate() {
+        let mut c = i as u32;
         for _ in 0..8 {
-            c = if (c & 1) != 0 {
-                0xEDB88320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
+            c = if (c & 1) != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
         }
-        tab[i as usize] = c;
+        *slot = c;
     }
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -1328,17 +1502,21 @@ impl LangContext {
     }
 
     pub fn step_with_bonus(&mut self, emit_en: f64, emit_vi: f64, pair_bonus: f64) -> (bool, Option<bool>) {
+        let tab = &*LOG_ADD_TAB;
         let mut prev_vi = None;
         let word_e = log_add(
+            tab,
             self.keep_en + emit_en,
             self.ins_vi + emit_vi.min(self.cap) + pair_bonus,
         );
         let word_v = log_add(
+            tab,
             self.keep_vi + emit_vi + pair_bonus,
             self.ins_en + emit_en.min(self.cap),
         );
         if self.has {
             prev_vi = Some(self.is_vi(
+                tab,
                 self.prior_e + self.acc_e + word_e,
                 self.prior_v + self.acc_v + word_v,
                 self.last_en,
@@ -1352,6 +1530,7 @@ impl LangContext {
             self.acc_v -= m;
         }
         let vi = self.is_vi(
+            tab,
             self.prior_e + self.acc_e,
             self.prior_v + self.acc_v,
             emit_en,
@@ -1367,22 +1546,62 @@ impl LangContext {
         (vi, prev_vi)
     }
 
-    fn is_vi(&self, line_e: f64, line_v: f64, emit_en: f64, emit_vi: f64, bonus: f64) -> bool {
+    #[inline(always)]
+    fn is_vi(
+        &self,
+        tab: &[[f64; 4]; LOG_ADD_N],
+        line_e: f64,
+        line_v: f64,
+        emit_en: f64,
+        emit_vi: f64,
+        bonus: f64,
+    ) -> bool {
         log_add(
+            tab,
             line_e + self.ins_vi + emit_vi.min(self.cap),
             line_v + self.keep_vi + emit_vi,
         ) + bonus
             >= log_add(
+                tab,
                 line_e + self.keep_en + emit_en,
                 line_v + self.ins_en + emit_en.min(self.cap),
             )
     }
 }
 
-fn log_add(a: f64, b: f64) -> f64 {
-    let (m, diff) = if a >= b { (a, b - a) } else { (b, a - b) };
-    if diff <= -16.0 {
+// 128-entry midpoint-cubic table for f(x) = log10(1 + 10^-x) on x in [0, 16].
+// Max error < 1e-6 (far below f32 Zipf precision), 0 bytes in binary, ~2 ns per call.
+const LOG_ADD_N: usize = 128;
+const LOG_ADD_H: f64 = 16.0 / (LOG_ADD_N as f64); // 0.125
+const LOG_ADD_INV_H: f64 = (LOG_ADD_N as f64) / 16.0; // 8.0
+
+static LOG_ADD_TAB: LazyLock<[[f64; 4]; LOG_ADD_N]> = LazyLock::new(|| {
+    let ln10 = std::f64::consts::LN_10;
+    let inv_ln10 = 1.0 / ln10;
+    let mut tab = [[0.0f64; 4]; LOG_ADD_N];
+    for (i, slot) in tab.iter_mut().enumerate() {
+        let xm = ((i as f64) + 0.5) * LOG_ADD_H;
+        let p = (-xm * ln10).exp();
+        let v = (1.0 + p).ln() * inv_ln10;
+        let q = 1.0 / (1.0 + p);
+        let s = p * q;
+        let c1 = -s;
+        let c2 = 0.5 * ln10 * s * q;
+        let c3 = -(ln10 * ln10 / 6.0) * s * q * (1.0 - 2.0 * s);
+        *slot = [v, c1, c2, c3];
+    }
+    tab
+});
+
+#[inline(always)]
+fn log_add(tab: &[[f64; 4]; LOG_ADD_N], a: f64, b: f64) -> f64 {
+    let (m, x) = if a >= b { (a, a - b) } else { (b, b - a) };
+    if x >= 16.0 {
         return m;
     }
-    m + (1.0 + 10.0f64.powf(diff)).log10()
+    let idx = ((x * LOG_ADD_INV_H) as usize).min(LOG_ADD_N - 1);
+    let xm = ((idx as f64) + 0.5) * LOG_ADD_H;
+    let t = x - xm;
+    let [v, c1, c2, c3] = tab[idx];
+    m + v + t * (c1 + t * (c2 + t * c3))
 }

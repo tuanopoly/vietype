@@ -39,7 +39,7 @@ done
 
 echo "== vietype $VERSION: building $TARGETS"
 for t in $TARGETS; do
-    cargo build --release --locked --target "$t" --quiet
+    cargo build --release --locked --features external-lang-data --target "$t" --quiet
 done
 
 rm -rf "$APP" "$APP.dSYM" "$WORK"
@@ -52,6 +52,16 @@ lipo -create -output "$BIN" \
 dsymutil "$BIN" -o "$APP.dSYM" 2>/dev/null || echo "warning: dsymutil failed; no dSYM"
 strip "$BIN"
 cp "$BIN" "$APP/Contents/MacOS/vietype"
+
+LANG_DATA=""
+for cand in "$ROOT/../assets/lang-data.bin.gz" "$ROOT/../vietype/assets/lang-data.bin.gz"; do
+    if [ -f "$cand" ]; then
+        LANG_DATA="$cand"
+        break
+    fi
+done
+[ -n "$LANG_DATA" ] || { echo "missing lang-data.bin.gz" >&2; exit 1; }
+cp "$LANG_DATA" "$APP/Contents/Resources/lang-data.bin.gz"
 
 cp packaging/Info.plist "$APP/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"

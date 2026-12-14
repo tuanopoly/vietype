@@ -26,7 +26,10 @@ Run with: python scripts\\pack-lang-data.py
 from collections import Counter
 import gzip
 import math
+import shutil
 import struct
+import subprocess
+import tempfile
 from pathlib import Path
 
 MAGIC = b"VTL2"
@@ -172,6 +175,40 @@ def pack_binary_v2(en_map, vi_map, pairs):
     )
 
 
+def gzip_best(raw: bytes) -> bytes:
+    """Deterministic maximum-compression RFC-1952 gzip (uses 7-Zip deflate if available)."""
+    seven_zip = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
+    if Path(seven_zip).is_file():
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_path = Path(tmp) / "vtl2.bin"
+            gz_path = Path(tmp) / "vtl2.bin.gz"
+            raw_path.write_bytes(raw)
+            res = subprocess.run(
+                [seven_zip, "a", "-tgzip", "-mx=9", "-mfb=258", "-mpass=15", str(gz_path), str(raw_path)],
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode == 0 and gz_path.is_file():
+                src = gz_path.read_bytes()
+                # Strip FNAME header (bit 3) and zero mtime + OS=255 for deterministic output.
+                if len(src) >= 18 and src[:2] == b"\x1f\x8b":
+                    flg = src[3]
+                    pos = 10
+                    if flg & 0x04:
+                        xlen = src[pos] | (src[pos + 1] << 8)
+                        pos += 2 + xlen
+                    if flg & 0x08:
+                        pos = src.index(0, pos) + 1
+                    if flg & 0x10:
+                        pos = src.index(0, pos) + 1
+                    if flg & 0x02:
+                        pos += 2
+                    out = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff" + src[pos:]
+                    if gzip.decompress(out) == raw:
+                        return out
+    return gzip.compress(raw, compresslevel=9, mtime=0)
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     data_dir = root / "data"
@@ -192,7 +229,7 @@ def main():
     pairs = read_pairs(data_dir / "vi-pairs.tsv")
     bin_body = pack_binary_v2(en_map, vi_map, pairs)
     bin_out = assets_dir / "lang-data.bin.gz"
-    bin_out.write_bytes(gzip.compress(bin_body, compresslevel=9, mtime=0))
+    bin_out.write_bytes(gzip_best(bin_body))
     print(
         f"{bin_out.name}: {len(en_map)} en, {len(vi_map)} vi, {len(pairs)} pairs, "
         f"{bin_out.stat().st_size // 1024} KB ({bin_out.stat().st_size} bytes)"

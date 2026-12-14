@@ -26,6 +26,7 @@ mod english_words_window;
 mod ffi;
 mod hook;
 mod inject;
+mod input_source;
 mod login_item;
 mod menu;
 mod notice;
@@ -59,7 +60,7 @@ fn usage() -> ! {
 
 fn load_model() -> (Option<Arc<LangModel>>, f64) {
     let t = Instant::now();
-    let m = match LangModel::from_resource() {
+    let m = match app::load_lang_model() {
         Ok(m) => Some(Arc::new(m)),
         Err(e) => {
             eprintln!("language tables failed to load: {}", e);
@@ -80,6 +81,15 @@ fn check() {
     println!("CGPreflightListenEventAccess:   {}", unsafe { ffi::CGPreflightListenEventAccess() });
     println!("CGPreflightPostEventAccess:     {}", unsafe { ffi::CGPreflightPostEventAccess() });
     println!("IsSecureEventInputEnabled:      {}", ffi::secure_input());
+    match input_source::current() {
+        Some(src) => println!(
+            "keyboard input source:          {} ({:?}, conflict={})",
+            src.id,
+            src.name,
+            input_source::is_vietnamese_im(&src.id)
+        ),
+        None => println!("keyboard input source:          (unknown)"),
+    }
 
     // TCC charges a command-line tool to its "responsible" app: the terminal
     // (or IDE) it was started from. Show the chain so phase 2 knows what to allow.

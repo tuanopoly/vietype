@@ -230,6 +230,11 @@ pub struct Hook {
     /// Set aside by one of vietype's own windows (shortcut keys, the English
     /// word list): every key passes as typed, shortcuts included.
     pub paused: bool,
+    /// Set while a conflicting macOS Vietnamese input source (Apple Telex,
+    /// VNI, etc.) is active: every key passes through untouched so the two
+    /// never fight each other. Kept separate from `paused` so closing our
+    /// own windows never clears it.
+    pub source_paused: bool,
     pub flip_key_mode: FlipKeyMode,
     pub toggle_hotkey: ToggleHotkey,
     /// While Vietnamese is off, shortcuts still expand (Composer English mode).
@@ -270,6 +275,7 @@ impl Hook {
         Self {
             enabled: true,
             paused: false,
+            source_paused: false,
             flip_key_mode: FlipKeyMode::DoubleShift,
             toggle_hotkey: ToggleHotkey::CtrlShift,
             shortcuts_in_english: false,
@@ -451,7 +457,7 @@ impl Hook {
 
     /// Vietnamese off, but shortcuts still expand.
     fn english_shortcuts(&self) -> bool {
-        !self.enabled && !self.paused && self.shortcuts_in_english && self.composer.shortcuts_enabled
+        !self.enabled && !self.paused && !self.source_paused && self.shortcuts_in_english && self.composer.shortcuts_enabled
     }
 
     pub fn handle_key_with(&mut self, k: KeyIn, p: &mut dyn FieldProbe) -> Decision {
@@ -467,7 +473,7 @@ impl Hook {
             self.enabled = !self.enabled;
             return Decision::Toggled(self.enabled);
         }
-        if self.paused || (!self.enabled && !self.english_shortcuts()) {
+        if self.paused || self.source_paused || (!self.enabled && !self.english_shortcuts()) {
             return Decision::Pass;
         }
         if k.app != self.last_app {
@@ -608,7 +614,7 @@ impl Hook {
             match self.last_tap {
                 Some(t) if time.saturating_sub(t) <= DOUBLE_TAP_MS => {
                     self.last_tap = None;
-                    if self.enabled && !self.paused {
+                    if self.enabled && !self.paused && !self.source_paused {
                         if app != self.last_app {
                             self.reset();
                             self.last_app = app;
@@ -842,8 +848,19 @@ mod tests {
 
     fn model() -> Arc<LangModel> {
         static M: OnceLock<Arc<LangModel>> = OnceLock::new();
-        M.get_or_init(|| Arc::new(LangModel::from_resource().expect("embedded tables")))
-            .clone()
+        M.get_or_init(|| {
+            #[cfg(not(feature = "external-lang-data"))]
+            let m = LangModel::from_resource().expect("embedded tables");
+            #[cfg(feature = "external-lang-data")]
+            let m = {
+                let bytes = std::fs::read("../assets/lang-data.bin.gz")
+                    .or_else(|_| std::fs::read("../vietype/assets/lang-data.bin.gz"))
+                    .expect("external lang-data.bin.gz");
+                LangModel::from_gzip_bytes(&bytes).expect("load lang-data.bin.gz")
+            };
+            Arc::new(m)
+        })
+        .clone()
     }
 
     fn run(method: InputMethod, keys: &str) -> String {
@@ -1529,6 +1546,22 @@ mod tests {
         assert_eq!(run_script(&mut h, &parse_script("tieengs ko ").unwrap(), false).string(), "tieengs ko ");
         assert_eq!(run_script(&mut h, &parse_script("aa{flip}").unwrap(), false).string(), "aa");
         h.paused = false;
+        assert_eq!(run_script(&mut h, &parse_script("tieengs ").unwrap(), false).string(), "tiếng ");
+    }
+
+    #[test]
+    fn source_paused_hook_passes_everything_independently_of_paused() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.shortcuts_in_english = true;
+        h.source_paused = true;
+        assert_eq!(run_script(&mut h, &parse_script("tieengs ko ").unwrap(), false).string(), "tieengs ko ");
+        assert_eq!(run_script(&mut h, &parse_script("aa{flip}").unwrap(), false).string(), "aa");
+        // Closing a vietype window clears `paused`, not `source_paused`.
+        h.paused = true;
+        h.paused = false;
+        assert_eq!(run_script(&mut h, &parse_script("tieengs ").unwrap(), false).string(), "tieengs ");
+        // Clearing `source_paused` resumes typing immediately.
+        h.source_paused = false;
         assert_eq!(run_script(&mut h, &parse_script("tieengs ").unwrap(), false).string(), "tiếng ");
     }
 

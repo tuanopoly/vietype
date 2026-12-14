@@ -1,6 +1,6 @@
 [package]
 name = "vietype-mac"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 license = "MIT"
 description = "vietype for macOS: Vietnamese input (Telex, VNI) in the menu bar"
@@ -8,6 +8,11 @@ description = "vietype for macOS: Vietnamese input (Telex, VNI) in the menu bar"
 [[bin]]
 name = "vietype"
 path = "src/main.rs"
+
+[features]
+# Load lang-data.bin.gz once from vietype.app/Contents/Resources/ instead of
+# embedding it twice (once per architecture) in the universal binary.
+external-lang-data = ["vietype/external-lang-data"]
 
 [dependencies]
 vietype = { path = "../rust" }

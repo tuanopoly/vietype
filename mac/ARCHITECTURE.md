@@ -40,6 +40,7 @@ It exits at once if Accessibility is not granted. The live suite
 | `hook.rs` | Platform-free key decisions (Composer, Ctrl+Shift, Shift-Shift, screen model, password fields, dry-run simulator). |
 | `ax.rs` | Accessibility probe of the focused field (text before the caret, autocomplete, password fields and terminal prompts); the Safari replacement path; per-app warm-up. |
 | `inject.rs` | Turns an edit into posted events (Safari selection path). |
+| `input_source.rs` | macOS input source watch and auto-switch (`TISCopyCurrentKeyboardInputSource`, `TISSelectInputSource`): switches away from Apple's built-in Vietnamese layouts (`VietnameseIM`, `keylayout.Vietnamese`) to ABC/U.S. at launch or when Vietnamese is turned on; pauses the Hook (`source_paused`) and offers a one-click menu switch if the user picks Apple Vietnamese later. |
 | `onboarding.rs` | First-run and permission guide (P1): `show_if_needed()`, `show()`; pure `Guide` logic. |
 | `about.rs` | About window (P1): `show()`. |
 | `ui.rs` | Small AppKit helpers (P1): flipped content view, labels, buttons, windows, `open_url`, `alert`, drawing to bitmaps and PNG. |
@@ -111,8 +112,8 @@ state::update -> listeners: settings::save (saved parts), apply_to_hook (engine 
 `AppState` (state.rs): settings `enabled`, `method`, `new_style`,
 `auto_detect`, `flip_key`, `per_app`, `shortcuts_enabled`,
 `password_check`, `update_check`, `shortcuts`, `apps` (lowercased bundle id
--> on); runtime `current_app` and `flags` (`no_permission`, `tap_running`,
-`secure_input`, `secure_input_stuck` after 30 s, `tables_failed`).
+-> on); runtime `current_app`, `conflict_source_name` and `flags` (`no_permission`, `tap_running`,
+`secure_input`, `secure_input_stuck` after 30 s, `tables_failed`, `conflict_source`).
 
 `Changes`: `ENABLED`, `METHOD`, `OPTIONS` (the seven booleans), `SHORTCUTS`,
 `APPS`, `CURRENT_APP`, `FLAGS`; `SAVED` = the first five.
@@ -173,6 +174,7 @@ the macOS additions. Top to bottom (`menu::GROUPS`):
 ```
 (status lines, each only when it applies, then a separator)
   vietype chưa có quyền Trợ năng, chưa gõ được. Bấm để xem cách bật   -> onboarding::show
+  Đang bật <Telex> của macOS, vietype tạm dừng. Bấm để chuyển sang ABC -> app::switch_away_from_vietnamese_im
   <App> đang khóa bàn phím (Secure Input), vietype tạm dừng            (disabled)
   Đóng ô mật khẩu hoặc thoát <App> để gõ tiếp.                         (disabled)
   Có bản vietype mới: <ver>. Bấm để tải về                              -> opens the URL
