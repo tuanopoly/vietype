@@ -170,8 +170,9 @@ name ends in `.reg`, which Windows can import with a double-click.
 - Detection gets about 99% of words right in tests, and words that are both English and
   Vietnamese (`hair`, `list`, `now`) can come out wrong mid-sentence. Tap Shift twice.
 - Keys sent by other apps (on-screen keyboard, auto-type) go through Telex like your own.
-- Tested in TextEdit, Terminal, Safari (textarea, text input, address bar) and Chrome (textarea,
-  text input, address bar). Not tested in Notes, Mail, Messages, Zalo, Messenger, Telegram, Slack,
+- Tested in TextEdit, Notes, Terminal, Safari (textarea, text input, address bar) and Chrome
+  (textarea, text input, address bar). In Notes, turn off macOS auto-correct if it rewrites
+  Vietnamese words on space. Not tested in Mail, Messages, Zalo, Messenger, Telegram, Slack,
   Discord, Word or Firefox. Mail and other apps built on WebKit may have the edit race that Safari
   had before its fix.
 

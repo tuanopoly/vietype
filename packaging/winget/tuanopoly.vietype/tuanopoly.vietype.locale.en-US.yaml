@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
 
 PackageIdentifier: tuanopoly.vietype
-PackageVersion: 0.9.0
+PackageVersion: 0.9.1
 PackageLocale: en-US
 Publisher: tuanopoly
 PublisherUrl: https://github.com/tuanopoly
@@ -21,6 +21,6 @@ Tags:
 - vni
 - ime
 - keyboard
-ReleaseNotesUrl: https://github.com/tuanopoly/vietype/releases/tag/v0.9.0
+ReleaseNotesUrl: https://github.com/tuanopoly/vietype/releases/tag/v0.9.1
 ManifestType: defaultLocale
 ManifestVersion: 1.10.0

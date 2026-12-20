@@ -6,7 +6,7 @@ vietype types Vietnamese on Windows and macOS with Telex or VNI, and tells Engli
 - **macOS 13 (Ventura) or later.** One universal menu-bar app for Apple silicon and Intel Macs, signed with a Developer ID and notarized by Apple, with no Dock icon. Full macOS guide: [mac/docs/README-mac.md](mac/docs/README-mac.md) (English) and [mac/docs/huong-dan-mac.txt](mac/docs/huong-dan-mac.txt) (Vietnamese).
 
 <p align="center">
-  <img src="mac/assets/preview/menubar-light@2x.png" alt="vietype menu-bar icons for Vietnamese, English, and missing Accessibility permission" width="320">
+  <img src="assets/demo.gif" alt="vietype typing mixed English and Vietnamese sentences in Telex with no mode switch" width="680">
 </p>
 
 ## Download and install
@@ -42,6 +42,10 @@ A `V` icon appears in the system tray. Press and release Ctrl+Shift alone (or Al
 5. Grant Accessibility permission when the first-run guide appears (System Settings > Privacy & Security > Accessibility > turn on vietype). No restart is needed; the window closes on its own as soon as permission takes effect.
 
 A `VI` or `EN` icon appears in the menu bar. Press and release Control+Shift alone (or Option+Z, if you pick it in "Phím bật/tắt"), or use the menu, to switch languages. Turn off other Vietnamese input tools first. If Apple's built-in Vietnamese keyboard (Telex, Simple Telex, VNI, or VIQR) is active when vietype starts or turns on, vietype switches macOS to ABC or U.S. for you; if you switch back to it later, vietype pauses and shows a one-click switch in the menu. See [mac/docs/README-mac.md](mac/docs/README-mac.md) for troubleshooting, login-item setup, and importing shortcuts from Windows.
+
+<p align="center">
+  <img src="mac/assets/preview/menubar-light@2x.png" alt="vietype menu-bar icons for Vietnamese, English, and missing Accessibility permission" width="320">
+</p>
 
 <p align="center">
   <img src="mac/assets/preview/guide-permission-light.png" alt="First-run Accessibility permission guide on macOS" width="420">
