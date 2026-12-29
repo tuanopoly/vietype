@@ -310,6 +310,7 @@ fn try_start_tap() {
     let model = MODEL.with(|m| m.borrow().clone());
     let mut hook = Hook::new(state::with(|s| s.method), model);
     hook.filler = o.filler;
+    hook.paused = tap::is_window_paused();
     state::with(|s| apply_to_hook(&mut hook, s));
     // 30 ms per Accessibility message, then fall back. Warmed up from a
     // run-loop timer in tap.rs.
@@ -351,6 +352,13 @@ fn tick() {
     if was_no_perm {
         let ok = tap::recreate();
         eprintln!("vietype: Accessibility permission restored: {}", if ok { "tap re-created" } else { "re-creation failed" });
+        if !ok {
+            state::update(|s| {
+                s.flags.no_permission = true;
+                s.flags.tap_running = false;
+            });
+            return;
+        }
     }
     let secure = secure_input();
     let stuck = SECURE_SINCE.with(|c| {
@@ -444,15 +452,27 @@ pub fn run(o: Options) -> i32 {
         if ch.has(Changes::SAVED) {
             settings::with_store(|st| settings::save(st, s, ch & Changes::SAVED));
         }
-        if ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS | Changes::ENGLISH_WORDS) {
+        const HOOK_SETTINGS: Changes =
+            Changes(Changes::METHOD.0 | Changes::OPTIONS.0 | Changes::SHORTCUTS.0 | Changes::ENGLISH_WORDS.0);
+        if ch.has(HOOK_SETTINGS) {
             tap::with_hook(|h| apply_to_hook(h, s));
-        } else if ch.has(Changes::FLAGS) {
-            tap::with_hook(|h| {
-                if h.source_paused != s.flags.conflict_source {
-                    h.source_paused = s.flags.conflict_source;
-                    h.reset();
-                }
-            });
+        } else {
+            if ch.has(Changes::ENABLED) {
+                tap::with_hook(|h| {
+                    if h.enabled != s.enabled {
+                        h.enabled = s.enabled;
+                        h.reset();
+                    }
+                });
+            }
+            if ch.has(Changes::FLAGS) {
+                tap::with_hook(|h| {
+                    if h.source_paused != s.flags.conflict_source {
+                        h.source_paused = s.flags.conflict_source;
+                        h.reset();
+                    }
+                });
+            }
         }
     });
 

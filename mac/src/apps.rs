@@ -176,14 +176,18 @@ pub fn start(on_change: Box<dyn Fn(&FrontApp)>) {
         if !dc.is_null() {
             static OBSERVER: u8 = 0; // an identity for the observer
             for n in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+                let name = cfstr(n);
                 CFNotificationCenterAddObserver(
                     dc,
                     &OBSERVER as *const u8 as *const c_void,
                     on_distributed,
-                    cfstr(n),
+                    name,
                     std::ptr::null(),
                     CFNotificationSuspensionBehaviorDeliverImmediately,
                 );
+                if !name.is_null() {
+                    CFRelease(name as CFTypeRef);
+                }
             }
         }
         // The app in front now. Deferred: AX messages (the warm-up) fail

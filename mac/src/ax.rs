@@ -25,8 +25,11 @@ use crate::hook::{Field, FieldProbe};
 type AXUIElementRef = *const c_void;
 type AXError = i32;
 const kAXErrorSuccess: AXError = 0;
+const kAXErrorAttributeUnsupported: AXError = -25205;
+const kAXErrorParameterizedAttributeUnsupported: AXError = -25213;
 const kAXValueTypeCFRange: u32 = 4;
 const kCFStringEncodingUTF8: u32 = 0x0800_0100;
+const kCFNumberCFIndexType: CFIndex = 14;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,14 +69,17 @@ extern "C" {
     fn CFStringGetCharacters(s: CFStringRef, range: CFRange, buf: *mut u16);
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(num: CFTypeRef, kind: CFIndex, out: *mut c_void) -> Boolean;
     fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> Boolean;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
 }
 
 /// Fields that can show an inline completion after the caret: combo boxes,
 /// search fields (subrole), a text field inside a combo box or a toolbar
-/// (browser address bars: Safari's has no other sign), and any field that
-/// declares AXAutocompleteValue (Chrome's omnibox says "both").
+/// (browser address bars: Safari's has no other sign), and any field whose
+/// AXAutocompleteValue declares inline completion ("inline" or "both", like
+/// Chrome's omnibox; "list" is a dropdown popup with no inline selection).
 /// `ancestors`: roles of the parent, grandparent, ... (a few levels).
 pub fn autocomplete_role(
     role: Option<&str>,
@@ -90,7 +96,7 @@ pub fn autocomplete_role(
             || subrole == Some("AXSearchField")
             || ancestors.first() == Some(&"AXComboBox")
             || in_toolbar
-            || matches!(autocomplete_value, Some(v) if !v.is_empty() && v != "none"),
+            || matches!(autocomplete_value, Some(v) if v.eq_ignore_ascii_case("inline") || v.eq_ignore_ascii_case("both")),
     )
 }
 
@@ -144,10 +150,8 @@ pub fn terminal_prompt(before: &str) -> bool {
     let Some(body) = line.strip_suffix(':').or_else(|| line.strip_suffix('\u{FF1A}')) else {
         return false;
     };
-    let tail: String = {
-        let v: Vec<char> = body.chars().collect();
-        v[v.len().saturating_sub(PROMPT_TAIL)..].iter().collect::<String>().to_lowercase()
-    };
+    let start = body.char_indices().rev().nth(PROMPT_TAIL - 1).map_or(0, |(i, _)| i);
+    let tail = body[start..].to_lowercase();
     if ["password", "passphrase", "passcode", "mật khẩu"].iter().any(|w| tail.contains(w)) {
         return true;
     }
@@ -211,6 +215,8 @@ const CATCH_UP: Duration = Duration::from_millis(50);
 /// Timeout for `warm_app`'s first messages into an app (the main thread
 /// waits at most this long, once per app).
 const WARM_TIMEOUT_S: f32 = 0.25;
+/// TTL for cached static per-element AX metadata (never caches `secure_role`).
+const META_CACHE_TTL: Duration = Duration::from_millis(1500);
 
 /// Characters of `units` (UTF-16) ending at `end`, at most `max_units` long.
 pub fn utf16_tail(units: &[u16], end: usize, max_units: usize) -> String {
@@ -223,6 +229,63 @@ pub fn utf16_tail(units: &[u16], end: usize, max_units: usize) -> String {
     String::from_utf16_lossy(&units[start..end])
 }
 
+fn is_combining_mark(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}')
+}
+
+fn is_mid_word_char(c: char) -> bool {
+    c.is_alphanumeric() || is_combining_mark(c)
+}
+
+fn after_char_is_mid_word(s: &str) -> Option<bool> {
+    s.chars().next().map(is_mid_word_char)
+}
+
+fn decode_before_units(units: &[u16], has_prefix: bool) -> String {
+    let drop_lead = has_prefix && units.first().is_some_and(|u| (0xDC00..0xE000).contains(u));
+    let max_u = units.len().saturating_sub(usize::from(drop_lead));
+    utf16_tail(units, units.len(), max_u)
+}
+
+/// Splits a coalesced UTF-16 window `[loc - k .. loc + after_len]` at `k`.
+/// Returns `None` if fewer units than needed were returned (e.g. an empty
+/// string when `loc < total`), so the caller falls back to `AXValue`.
+fn split_around_caret(units: &[u16], k: usize, has_prefix: bool, at_end: bool) -> Option<(String, Option<bool>)> {
+    if at_end {
+        if units.len() != k {
+            return None;
+        }
+        return Some((decode_before_units(units, has_prefix), Some(false)));
+    }
+    if units.len() <= k {
+        return None;
+    }
+    let before = decode_before_units(&units[..k], has_prefix);
+    let after_s = String::from_utf16_lossy(&units[k..]);
+    let after = after_char_is_mid_word(&after_s);
+    Some((before, after))
+}
+
+/// Extracts the trailing word from `before` when it is eligible for
+/// re-opening after a cursor move: non-empty contiguous letters/digits at the
+/// end of `before`, not glued to a URL/email/identifier separator or an NFD
+/// combining mark.
+pub fn trailing_word(before: &str) -> Option<String> {
+    let mut start = before.len();
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_alphabetic() || ch.is_ascii_digit() {
+            start = idx;
+        } else {
+            if matches!(ch, '.' | '/' | '@' | '_' | ':') || is_combining_mark(ch) {
+                return None;
+            }
+            break;
+        }
+    }
+    let word = &before[start..];
+    (!word.is_empty()).then(|| word.to_string())
+}
+
 struct Names {
     focused_app: CFStringRef,
     focused: CFStringRef,
@@ -232,6 +295,7 @@ struct Names {
     parent: CFStringRef,
     selected_range: CFStringRef,
     string_for_range: CFStringRef,
+    num_chars: CFStringRef,
     value: CFStringRef,
     manual: CFStringRef,
     web_area: CFStringRef,
@@ -307,6 +371,17 @@ fn range_of(v: &Owned) -> Option<CFRange> {
     (ok != 0).then_some(r)
 }
 
+fn cfindex_of(v: &Owned) -> Option<CFIndex> {
+    unsafe {
+        if CFGetTypeID(v.0) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: CFIndex = 0;
+        let ok = CFNumberGetValue(v.0, kCFNumberCFIndexType, &mut out as *mut CFIndex as *mut c_void);
+        (ok != 0).then_some(out)
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     pub probes: u32,
@@ -333,6 +408,18 @@ impl Drop for WebField {
     }
 }
 
+/// Cached static metadata for one focused element (TTL `META_CACHE_TTL`).
+/// SECURITY: never caches `secure_role`, so password visibility toggles are
+/// always detected immediately.
+struct ElMeta {
+    el: Owned,
+    cached_at: Instant,
+    terminal_subrole: bool,
+    base_autocomplete: Option<bool>,
+    in_web_area: Option<bool>,
+    no_string_for_range: bool,
+}
+
 pub struct Ax {
     /// The field check (fix-field). Off with --no-ax.
     pub enabled: bool,
@@ -354,11 +441,9 @@ pub struct Ax {
     apps: Vec<(i32, AXUIElementRef)>,
     /// pid -> kind (executable path, looked up once per pid).
     kinds: Vec<(i32, Kind)>,
-    /// The last element looked up for an AXWebArea, and the answer.
-    last_el: Option<Owned>,
-    last_in_web: bool,
-    /// For the same element: is it a secure text field (None: not read yet).
-    last_secure: Option<bool>,
+    /// Cached static metadata for the last focused element (invalidated on
+    /// app switch, mouse down, or TTL expiry).
+    meta: Option<ElMeta>,
     /// Pids whose AX connection was opened by `warm_app`.
     warmed: Vec<i32>,
     /// Edits dropped as password fields, by rule.
@@ -381,6 +466,7 @@ impl Drop for Ax {
                 self.names.parent,
                 self.names.selected_range,
                 self.names.string_for_range,
+                self.names.num_chars,
                 self.names.value,
                 self.names.manual,
                 self.names.web_area,
@@ -431,6 +517,7 @@ impl Ax {
                 parent: cfstr("AXParent"),
                 selected_range: cfstr("AXSelectedTextRange"),
                 string_for_range: cfstr("AXStringForRange"),
+                num_chars: cfstr("AXNumberOfCharacters"),
                 value: cfstr("AXValue"),
                 manual: cfstr("AXManualAccessibility"),
                 web_area: cfstr("AXWebArea"),
@@ -438,9 +525,7 @@ impl Ax {
             sys,
             apps: Vec::new(),
             kinds: Vec::new(),
-            last_el: None,
-            last_in_web: false,
-            last_secure: None,
+            meta: None,
             warmed: Vec::new(),
             secure_fields: 0,
             prompts: 0,
@@ -535,12 +620,38 @@ impl Ax {
         Some(Owned(out))
     }
 
+    /// Drops cached per-element AX metadata (called on app switch and click).
+    pub fn invalidate_cache(&mut self) {
+        self.meta = None;
+    }
+
+    fn meta_matches(&self, el: &Owned) -> bool {
+        self.meta.as_ref().is_some_and(|m| {
+            m.cached_at.elapsed() < META_CACHE_TTL && unsafe { CFEqual(m.el.0, el.0) } != 0
+        })
+    }
+
+    fn ensure_meta(&mut self, el: &Owned) -> &mut ElMeta {
+        if !self.meta_matches(el) {
+            unsafe { CFRetain(el.0) };
+            self.meta = Some(ElMeta {
+                el: Owned(el.0),
+                cached_at: Instant::now(),
+                terminal_subrole: false,
+                base_autocomplete: None,
+                in_web_area: None,
+                no_string_for_range: false,
+            });
+        }
+        self.meta.as_mut().unwrap()
+    }
+
     /// The element sits in web content (an AXWebArea above it). Cached for
     /// the last element, so typing in one field walks the parents once.
     fn in_web_area(&mut self, el: &Owned) -> bool {
-        if let Some(last) = &self.last_el {
-            if unsafe { CFEqual(last.0, el.0) } != 0 {
-                return self.last_in_web;
+        if self.meta_matches(el) {
+            if let Some(found) = self.meta.as_ref().and_then(|m| m.in_web_area) {
+                return found;
             }
         }
         let n = &self.names;
@@ -556,37 +667,24 @@ impl Ax {
             }
             cur = copy_attr(p.0, n.parent);
         }
-        unsafe { CFRetain(el.0) };
-        self.last_el = Some(Owned(el.0));
-        self.last_in_web = found;
-        self.last_secure = None;
+        self.ensure_meta(el).in_web_area = Some(found);
         found
     }
 
-    /// The Safari path's password question: the subrole of the element that
-    /// `in_web_area` just looked at, read once per element.
-    fn web_secure(&mut self, el: &Owned) -> bool {
-        let same = self.last_el.as_ref().is_some_and(|l| unsafe { CFEqual(l.0, el.0) } != 0);
-        if same {
-            if let Some(v) = self.last_secure {
-                return v;
-            }
-        }
+    /// The Safari path's password question: always read fresh so
+    /// `<input type="text">` <-> `<input type="password">` toggles ("Show
+    /// password") are caught immediately.
+    fn web_secure(&self, el: &Owned) -> bool {
         let n = &self.names;
         let role = copy_attr(el.0, n.role).and_then(|v| string_of(&v));
         let subrole = copy_attr(el.0, n.subrole).and_then(|v| string_of(&v));
-        let v = secure_role(role.as_deref(), subrole.as_deref());
-        if same {
-            self.last_secure = Some(v);
-        }
-        v
+        secure_role(role.as_deref(), subrole.as_deref())
     }
 
     /// The text before the caret (at most about `want` characters) and the
     /// selection. None for the text if it cannot be read.
-    fn before_caret(&self, el: AXUIElementRef, want: usize) -> (Option<String>, CFRange) {
-        let n = &self.names;
-        let Some(sel) = copy_attr(el, n.selected_range).and_then(|v| range_of(&v)) else {
+    fn before_caret(&mut self, el: &Owned, want: usize) -> (Option<String>, CFRange) {
+        let Some(sel) = copy_attr(el.0, self.names.selected_range).and_then(|v| range_of(&v)) else {
             return (None, CFRange::default());
         };
         if want == 0 {
@@ -595,29 +693,128 @@ impl Ax {
         let loc = sel.location.max(0);
         // UTF-16 units: two per character covers anything outside the BMP.
         let k = loc.min(want as CFIndex * 2 + 2);
-        let r = CFRange { location: loc - k, length: k };
-        unsafe {
-            let param = AXValueCreate(kAXValueTypeCFRange, &r as *const CFRange as *const c_void);
-            if !param.is_null() {
-                let param = Owned(param);
-                let mut out: CFTypeRef = std::ptr::null();
-                let err = AXUIElementCopyParameterizedAttributeValue(el, n.string_for_range, param.0, &mut out);
-                if err == kAXErrorSuccess && !out.is_null() {
-                    let out = Owned(out);
-                    if let Some(s) = string_of(&out) {
-                        return (Some(s), sel);
+        let skip_sfr = self.meta_matches(el) && self.meta.as_ref().is_some_and(|m| m.no_string_for_range);
+        if !skip_sfr {
+            let r = CFRange { location: loc - k, length: k };
+            let mut permanent_err = false;
+            let res = unsafe {
+                let param = AXValueCreate(kAXValueTypeCFRange, &r as *const CFRange as *const c_void);
+                if !param.is_null() {
+                    let param = Owned(param);
+                    let mut out: CFTypeRef = std::ptr::null();
+                    let err = AXUIElementCopyParameterizedAttributeValue(
+                        el.0,
+                        self.names.string_for_range,
+                        param.0,
+                        &mut out,
+                    );
+                    if err == kAXErrorSuccess && !out.is_null() {
+                        let out = Owned(out);
+                        string_of(&out)
+                    } else {
+                        permanent_err = err == kAXErrorAttributeUnsupported
+                            || err == kAXErrorParameterizedAttributeUnsupported;
+                        None
                     }
+                } else {
+                    None
                 }
+            };
+            if let Some(s) = res {
+                return (Some(s), sel);
+            }
+            if permanent_err {
+                self.ensure_meta(el).no_string_for_range = true;
             }
         }
         // No AXStringForRange: read only the k UTF-16 units before loc directly
         // from AXValue (avoids copying megabytes from large editors/terminals).
-        if let Some(v) = copy_attr(el, n.value) {
+        if let Some(v) = copy_attr(el.0, self.names.value) {
             if let Some(s) = slice_before_caret(&v, loc, k) {
                 return (Some(s), sel);
             }
         }
         (None, sel)
+    }
+
+    /// Reads the text before the caret (up to `want` chars) and whether the
+    /// character immediately after the caret is mid-word (alphanumeric or
+    /// combining mark). Coalesces before + after into one `AXStringForRange`
+    /// call, or at most one `AXValue` read on fallback.
+    fn read_around_caret(&mut self, el: &Owned, want: usize) -> Option<(String, Option<bool>)> {
+        let sel = copy_attr(el.0, self.names.selected_range).and_then(|v| range_of(&v))?;
+        if sel.length != 0 || sel.location <= 0 {
+            return None;
+        }
+        let loc = sel.location;
+        let k = loc.min(want as CFIndex * 2 + 2);
+        let start = loc - k;
+        let skip_sfr = self.meta_matches(el) && self.meta.as_ref().is_some_and(|m| m.no_string_for_range);
+        if !skip_sfr {
+            if let Some(total) = copy_attr(el.0, self.names.num_chars).and_then(|v| cfindex_of(&v)) {
+                let at_end = loc >= total;
+                let after_len = if at_end { 0 } else { (total - loc).min(2) };
+                let r = CFRange { location: start, length: k + after_len };
+                let mut permanent_err = false;
+                let units = unsafe {
+                    let param = AXValueCreate(kAXValueTypeCFRange, &r as *const CFRange as *const c_void);
+                    if !param.is_null() {
+                        let param = Owned(param);
+                        let mut out: CFTypeRef = std::ptr::null();
+                        let err = AXUIElementCopyParameterizedAttributeValue(
+                            el.0,
+                            self.names.string_for_range,
+                            param.0,
+                            &mut out,
+                        );
+                        if err == kAXErrorSuccess && !out.is_null() {
+                            let out = Owned(out);
+                            units_of(&out)
+                        } else {
+                            permanent_err = err == kAXErrorAttributeUnsupported
+                                || err == kAXErrorParameterizedAttributeUnsupported;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut units) = units {
+                    let split = split_around_caret(&units, k as usize, start > 0, at_end);
+                    units.fill(0);
+                    if let Some(pair) = split {
+                        return Some(pair);
+                    }
+                } else if permanent_err {
+                    self.ensure_meta(el).no_string_for_range = true;
+                }
+            }
+        }
+        // Fallback: read AXValue at most once for both before and after caret.
+        let v = copy_attr(el.0, self.names.value)?;
+        unsafe {
+            if CFGetTypeID(v.0) != CFStringGetTypeID() {
+                return None;
+            }
+            let total = CFStringGetLength(v.0);
+            if loc < 0 || loc > total {
+                return None;
+            }
+            let at_end = loc == total;
+            let after_len = if at_end { 0 } else { (total - loc).min(2) };
+            let total_len = (k + after_len) as usize;
+            let mut buf = vec![0u16; total_len];
+            if total_len > 0 {
+                CFStringGetCharacters(
+                    v.0,
+                    CFRange { location: start, length: k + after_len },
+                    buf.as_mut_ptr(),
+                );
+            }
+            let split = split_around_caret(&buf, k as usize, start > 0, at_end);
+            buf.fill(0);
+            split
+        }
     }
 
     /// Opens the AX connection to `pid` when it comes to the front (apps.rs),
@@ -675,54 +872,84 @@ impl Ax {
     }
 
     /// The focused application, asked from the system-wide element: used
-    /// when the event carries no target pid.
+    /// when the event carries no target pid. Falls back to NSWorkspace
+    /// (`apps::front`) when system-wide AXFocusedApplication fails (e.g.
+    /// `-25204` while some Electron apps are frontmost).
     pub fn focused_pid(&self) -> Option<i32> {
-        if self.sys.is_null() {
-            return None;
-        }
-        let mut out: CFTypeRef = std::ptr::null();
-        let err = unsafe { AXUIElementCopyAttributeValue(self.sys, self.names.focused_app, &mut out) };
-        if err != kAXErrorSuccess || out.is_null() {
-            if self.verbose {
+        if !self.sys.is_null() {
+            let mut out: CFTypeRef = std::ptr::null();
+            let err = unsafe { AXUIElementCopyAttributeValue(self.sys, self.names.focused_app, &mut out) };
+            if err == kAXErrorSuccess && !out.is_null() {
+                let app = Owned(out);
+                let mut pid = 0;
+                if unsafe { AXUIElementGetPid(app.0, &mut pid) } == kAXErrorSuccess && pid > 0 {
+                    return Some(pid);
+                }
+            } else if self.verbose {
                 eprintln!("ax: focused application: error {}", err);
             }
-            return None;
         }
-        let app = Owned(out);
-        let mut pid = 0;
-        let err = unsafe { AXUIElementGetPid(app.0, &mut pid) };
-        (err == kAXErrorSuccess && pid > 0).then_some(pid)
+        crate::apps::front().map(|a| a.pid).filter(|&p| p > 0)
     }
 
     /// The full probe of a field (Path::Probe). `terminal`: the app is a
     /// terminal emulator, whose line before the caret is read for a prompt.
-    fn describe(&self, el: &Owned, want: usize, terminal: bool) -> Snap {
-        let n = &self.names;
-        let role = copy_attr(el.0, n.role).and_then(|v| string_of(&v));
-        let subrole = copy_attr(el.0, n.subrole).and_then(|v| string_of(&v));
+    fn describe(&mut self, el: &Owned, want: usize, terminal: bool) -> Snap {
+        let role = copy_attr(el.0, self.names.role).and_then(|v| string_of(&v));
+        let subrole = copy_attr(el.0, self.names.subrole).and_then(|v| string_of(&v));
         if secure_role(role.as_deref(), subrole.as_deref()) {
             if self.verbose {
                 eprintln!("ax: role={:?} sub={:?}: password field", role, subrole);
             }
             return Snap { autocomplete: None, before: None, password: true };
         }
-        let terminal = terminal || subrole.as_deref() == Some("AXTerminalTextArea");
-        let mut ancestors: Vec<String> = Vec::with_capacity(ANCESTORS);
-        let mut up = copy_attr(el.0, n.parent);
-        while let Some(p) = up {
-            let Some(r) = copy_attr(p.0, n.role).and_then(|v| string_of(&v)) else { break };
-            // Web content and windows hold no browser toolbar.
-            let stop = matches!(r.as_str(), "AXWebArea" | "AXWindow" | "AXScrollArea") || role.as_deref() != Some("AXTextField");
-            ancestors.push(r);
-            if stop || ancestors.len() >= ANCESTORS {
-                break;
+        let terminal_subrole = subrole.as_deref() == Some("AXTerminalTextArea");
+        let terminal = terminal || terminal_subrole;
+        if want == 0 && !terminal {
+            if self.verbose {
+                eprintln!("ax: role={:?} sub={:?} want=0 fast-path", role, subrole);
             }
-            up = copy_attr(p.0, n.parent);
+            return Snap { autocomplete: None, before: None, password: false };
         }
-        let ac_value = copy_attr(el.0, n.autocomplete).and_then(|v| string_of(&v));
-        let anc: Vec<&str> = ancestors.iter().map(|s| s.as_str()).collect();
-        let mut autocomplete = autocomplete_role(role.as_deref(), subrole.as_deref(), &anc, ac_value.as_deref());
-        let (before, sel) = self.before_caret(el.0, if terminal { want.max(PROMPT_TAIL) } else { want });
+        let cached_ac = if self.meta_matches(el) {
+            self.meta.as_ref().and_then(|m| m.base_autocomplete)
+        } else {
+            None
+        };
+        let mut autocomplete = if let Some(ac) = cached_ac {
+            Some(ac)
+        } else {
+            let quick = matches!(role.as_deref(), Some("AXComboBox" | "AXSearchField"))
+                || subrole.as_deref() == Some("AXSearchField");
+            let ac = if quick {
+                Some(true)
+            } else {
+                let n = &self.names;
+                let mut ancestors: Vec<String> = Vec::with_capacity(ANCESTORS);
+                let mut up = copy_attr(el.0, n.parent);
+                while let Some(p) = up {
+                    let Some(r) = copy_attr(p.0, n.role).and_then(|v| string_of(&v)) else { break };
+                    // Web content and windows hold no browser toolbar.
+                    let stop = matches!(r.as_str(), "AXWebArea" | "AXWindow" | "AXScrollArea")
+                        || role.as_deref() != Some("AXTextField");
+                    ancestors.push(r);
+                    if stop || ancestors.len() >= ANCESTORS {
+                        break;
+                    }
+                    up = copy_attr(p.0, n.parent);
+                }
+                let ac_value = copy_attr(el.0, n.autocomplete).and_then(|v| string_of(&v));
+                let anc: Vec<&str> = ancestors.iter().map(|s| s.as_str()).collect();
+                autocomplete_role(role.as_deref(), subrole.as_deref(), &anc, ac_value.as_deref())
+            };
+            let meta = self.ensure_meta(el);
+            meta.terminal_subrole = terminal_subrole;
+            if let Some(v) = ac {
+                meta.base_autocomplete = Some(v);
+            }
+            ac
+        };
+        let (before, sel) = self.before_caret(el, if terminal { want.max(PROMPT_TAIL) } else { want });
         // A selection after the caret would take the first backspace.
         if sel.length > 0 {
             autocomplete = Some(true);
@@ -730,11 +957,11 @@ impl Ax {
         let password = terminal && sel.length == 0 && before.as_deref().is_some_and(terminal_prompt);
         if self.verbose {
             eprintln!(
-                "ax: role={:?} sub={:?} up={:?} autocomplete={:?} sel_len={} before_len={}{}",
+                "ax: role={:?} sub={:?} autocomplete={:?} cached={} sel_len={} before_len={}{}",
                 role,
                 subrole,
-                anc,
-                ac_value,
+                autocomplete,
+                cached_ac.is_some(),
                 sel.length,
                 before.as_ref().map_or(0, |b| b.chars().count()),
                 if password { " password prompt" } else { "" }
@@ -756,9 +983,9 @@ impl Ax {
         // The app may not have drawn the keys that went just before:
         // re-read the text until it agrees or the app had time to settle.
         while matches!(&s.before, Some(b) if !agrees(b)) && Instant::now() < self.last_out + self.settle {
-            std::thread::sleep(Duration::from_millis(3));
+            std::thread::sleep(Duration::from_millis(1));
             self.stats.retries += 1;
-            let (b, _) = self.before_caret(el.0, want);
+            let (b, _) = self.before_caret(el, want);
             if b.is_none() {
                 break;
             }
@@ -772,12 +999,12 @@ impl Ax {
     /// selection.
     fn replace(&mut self, el: Owned, want: usize, agrees: &dyn Fn(&str) -> bool) -> Field {
         let t0 = Instant::now();
-        let (mut before, mut sel) = self.before_caret(el.0, want);
+        let (mut before, mut sel) = self.before_caret(&el, want);
         let mut tries = 0;
         while matches!(&before, Some(b) if !agrees(b)) && t0.elapsed() < CATCH_UP {
             std::thread::sleep(Duration::from_millis(1));
             tries += 1;
-            (before, sel) = self.before_caret(el.0, want);
+            (before, sel) = self.before_caret(&el, want);
         }
         self.stats.retries += tries;
         self.waited_us = if tries > 0 { t0.elapsed().as_micros() } else { 0 };
@@ -836,6 +1063,7 @@ impl FieldProbe for Ax {
                             self.secure_fields += 1;
                             Field { password: true, ..Field::default() }
                         }
+                        Path::Replace if want == 0 => Field { replace: true, ..Field::default() },
                         Path::Replace => self.replace(el, want, agrees),
                         Path::Probe => self.probe(&el, want, agrees, kind == Kind::Terminal),
                         Path::Off => Field::default(),
@@ -871,6 +1099,47 @@ impl FieldProbe for Ax {
         }
         field
     }
+
+    fn word_before_caret(&mut self, app: i64) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let pid = match app {
+            1..=0x7FFF_FFFF => Some(app as i32),
+            _ => self.focused_pid(),
+        }?;
+        let kind = self.kind(pid);
+        let el = self.focused_el(pid)?;
+        let n = &self.names;
+        let role = copy_attr(el.0, n.role).and_then(|v| string_of(&v));
+        let subrole = copy_attr(el.0, n.subrole).and_then(|v| string_of(&v));
+        if secure_role(role.as_deref(), subrole.as_deref()) {
+            return None;
+        }
+        let terminal = kind == Kind::Terminal || subrole.as_deref() == Some("AXTerminalTextArea");
+        let want = if terminal { PROMPT_TAIL } else { 24 };
+        let deadline = self.last_out + Duration::from_millis(25);
+        let mut retries = 0u32;
+        loop {
+            let (before, after_alnum) = self.read_around_caret(&el, want)?;
+            if terminal && terminal_prompt(&before) {
+                return None;
+            }
+            if after_alnum == Some(false) {
+                if let Some(word) = trailing_word(&before) {
+                    if self.verbose {
+                        eprintln!("ax: reopen word len={}", word.chars().count());
+                    }
+                    return Some(word);
+                }
+            }
+            if retries >= 12 || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            retries += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -887,6 +1156,9 @@ mod tests {
         assert_eq!(r(Some("AXTextField"), None, &["AXComboBox"], None), Some(true));
         // Chrome's omnibox declares inline completion (and sits in a toolbar).
         assert_eq!(r(Some("AXTextField"), None, &["AXGroup"], Some("both")), Some(true));
+        assert_eq!(r(Some("AXTextField"), None, &["AXGroup"], Some("inline")), Some(true));
+        // Popup-only autocomplete (mentions, slash commands) has no inline selection.
+        assert_eq!(r(Some("AXTextArea"), None, &["AXGroup"], Some("list")), Some(false));
         assert_eq!(r(Some("AXTextField"), None, &["AXGroup"], Some("none")), Some(false));
         // Safari's address bar: only its place in the toolbar tells.
         assert_eq!(r(Some("AXTextField"), None, &["AXGroup", "AXToolbar", "AXWindow"], None), Some(true));
@@ -1002,5 +1274,52 @@ mod tests {
         let never = || -> bool { panic!("looked up the web area") };
         assert_eq!(choose_path(true, true, false, never), Probe);
         assert_eq!(choose_path(true, false, true, never), Probe);
+    }
+
+    #[test]
+    fn trailing_word_extracts_word_and_skips_glued_tokens() {
+        assert_eq!(trailing_word("đươc"), Some("đươc".into()));
+        assert_eq!(trailing_word("được vs đươc"), Some("đươc".into()));
+        assert_eq!(trailing_word("(đươc"), Some("đươc".into()));
+        assert_eq!(trailing_word("đươc "), None);
+        assert_eq!(trailing_word(""), None);
+        assert_eq!(trailing_word("foo.bar"), None);
+        assert_eq!(trailing_word("user@host"), None);
+        assert_eq!(trailing_word("foo_bar"), None);
+        assert_eq!(trailing_word("path/to"), None);
+        // NFD combining marks must reject the word rather than splitting it.
+        assert_eq!(trailing_word("e\u{0302}"), None);
+        assert_eq!(trailing_word("te\u{0302}n"), None);
+        assert_eq!(trailing_word("a\u{1AB0}b"), None);
+        assert_eq!(trailing_word("a\u{1DC0}b"), None);
+    }
+
+    #[test]
+    fn after_caret_and_split_handle_empty_and_combining_marks() {
+        // Empty after-caret string never claims "not mid-word" (None instead of Some(false)).
+        assert_eq!(after_char_is_mid_word(""), None);
+        assert_eq!(after_char_is_mid_word(" "), Some(false));
+        assert_eq!(after_char_is_mid_word("."), Some(false));
+        assert_eq!(after_char_is_mid_word("a"), Some(true));
+        assert_eq!(after_char_is_mid_word("\u{0301}"), Some(true));
+        assert_eq!(after_char_is_mid_word("\u{1AB0}"), Some(true));
+        assert_eq!(after_char_is_mid_word("\u{1DC0}"), Some(true));
+
+        // Coalesced split at end-of-text.
+        let end_u: Vec<u16> = "đươc".encode_utf16().collect();
+        assert_eq!(split_around_caret(&end_u, end_u.len(), false, true), Some(("đươc".into(), Some(false))));
+        // Empty response when loc < total returns None so caller falls back to AXValue.
+        assert_eq!(split_around_caret(&[], 4, false, false), None);
+        assert_eq!(split_around_caret(&end_u, end_u.len(), false, false), None);
+        // Coalesced split before space vs letter vs NFD combining mark.
+        let before_space: Vec<u16> = "đươc x".encode_utf16().collect();
+        assert_eq!(split_around_caret(&before_space, 4, false, false), Some(("đươc".into(), Some(false))));
+        let mid_word: Vec<u16> = "đươcx".encode_utf16().collect();
+        assert_eq!(split_around_caret(&mid_word, 4, false, false), Some(("đươc".into(), Some(true))));
+        let before_comb: Vec<u16> = "e\u{0302}".encode_utf16().collect();
+        assert_eq!(split_around_caret(&before_comb, 1, false, false), Some(("e".into(), Some(true))));
+        // Leading low surrogate dropped when window started mid-surrogate.
+        let surr: Vec<u16> = "😀ab ".encode_utf16().collect();
+        assert_eq!(split_around_caret(&surr[1..], 3, true, false), Some(("ab".into(), Some(false))));
     }
 }

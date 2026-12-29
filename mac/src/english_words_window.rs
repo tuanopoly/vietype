@@ -14,12 +14,12 @@
 // Saving: state::update(|s| s.english_words = list); app.rs writes the
 // setting EnglishWords and hands the list to the Hook (apply_to_hook).
 //
-// Typing here: the words must stay as typed, so the Hook is set aside for
-// the whole window while it is key (h.enabled = false and h.paused, so
-// shortcuts do not expand either), as shortcuts_window.rs does for its key
-// part, including its handling of a Ctrl+Shift/Option+Z toggle while
-// paused. Closing the window or another window becoming key gives the
-// Hook the state's value back.
+// Typing here: the words must stay as typed, so while this window is key it
+// sets its bit in the tap's shared window-pause bitmask
+// (`tap::PAUSE_ENGLISH_WORDS`), which sets `h.paused` without touching
+// `h.enabled` (so toggle hotkeys still flip the real state directly and
+// shortcuts do not expand either). Closing the window or another window
+// becoming key clears its bit.
 #![allow(dead_code, non_upper_case_globals)]
 
 use std::cell::{Cell, RefCell};
@@ -149,8 +149,6 @@ thread_local! {
     static UI: Cell<Option<Ui>> = const { Cell::new(None) };
     /// The text when the window was filled from the state (for "changed?").
     static ORIGINAL: RefCell<String> = const { RefCell::new(String::new()) };
-    /// The Hook is set aside (this window is key).
-    static PAUSED: Cell<bool> = const { Cell::new(false) };
     static WATCHING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -322,44 +320,10 @@ unsafe fn close_now(u: Ui) {
 fn refresh_pause() {
     let Some(u) = ui() else { return };
     let key: Bool = unsafe { msg0(u.window, sel("isKeyWindow")) };
-    set_paused(key != NO);
+    tap::set_window_paused(tap::PAUSE_ENGLISH_WORDS, key != NO);
 }
 
-fn set_paused(p: bool) {
-    let was = PAUSED.with(|c| c.replace(p));
-    if p {
-        check_paused_hook(was);
-    } else if was {
-        let on = state::with(|s| s.enabled);
-        tap::with_hook(|h| {
-            h.enabled = on;
-            h.paused = false;
-            h.reset();
-        });
-    }
-}
-
-/// While paused: keeps the Hook aside. If it is on, the toggle hotkey
-/// flipped it: apply what the user meant, the opposite of the state now.
-fn check_paused_hook(was_paused: bool) {
-    let on = tap::with_hook(|h| {
-        let on = h.enabled;
-        h.paused = true;
-        if on {
-            h.enabled = false;
-            h.reset();
-        }
-        on
-    });
-    if was_paused && on == Some(true) {
-        let want = !state::with(|s| s.enabled);
-        app::defer(move || {
-            state::update(|s| s.set_enabled_by_user(want));
-        });
-    }
-}
-
-/// Once: the state listener and the 0.3 s check.
+/// Once: the state listener for the count line.
 fn watch() {
     if WATCHING.with(|w| w.replace(true)) {
         return;
@@ -371,20 +335,6 @@ fn watch() {
                     unsafe { show_count(u) };
                 }
             });
-        }
-        if PAUSED.with(|p| p.get())
-            && ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS | Changes::ENGLISH_WORDS)
-        {
-            tap::with_hook(|h| {
-                h.enabled = false;
-                h.paused = true;
-                h.reset();
-            });
-        }
-    });
-    let _ = app::every(0.3, || {
-        if PAUSED.with(|p| p.get()) {
-            check_paused_hook(true);
         }
     });
 }
@@ -422,7 +372,7 @@ extern "C" fn d_should_close(_this: Id, _cmd: Sel, _w: Id) -> Bool {
 }
 
 extern "C" fn d_will_close(_this: Id, _cmd: Sel, _n: Id) {
-    guard("windowWillClose", || set_paused(false))
+    guard("windowWillClose", || tap::set_window_paused(tap::PAUSE_ENGLISH_WORDS, false))
 }
 
 /// The window's own key equivalents (no main menu with an Edit menu).

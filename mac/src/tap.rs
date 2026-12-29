@@ -26,6 +26,11 @@ use crate::inject::{after_select, as_replace, web_range, Post};
 
 /// Written to kCGEventSourceUserData on every event we post ("VTYP").
 pub const OWN_TAG: i64 = 0x5654_5950;
+/// Unassigned macOS virtual keycode used when posting Unicode strings.
+/// Using keycode 0 (`kVK_ANSI_A`) collides with a physically held `'a'` key
+/// during rollover (e.g. typing `a` then `w` -> `ă` while `a` is still down),
+/// causing macOS/Electron to drop the first synthetic keyDown.
+pub const UNICODE_KEYCODE: u16 = 0x6C;
 const WATCH_SECONDS: f64 = 1.0;
 
 /// Something the system did that matters to the tap (apps.rs reports them
@@ -129,11 +134,42 @@ struct TapState {
     on_toggle: fn(bool),
 }
 
+/// Window-pause bitmask slots for vietype's own editor windows.
+pub const PAUSE_SHORTCUTS: u8 = 1;
+pub const PAUSE_ENGLISH_WORDS: u8 = 2;
+
 thread_local! {
     /// The running tap (main thread). Null until `start` succeeded.
     static TAP: Cell<*mut TapState> = const { Cell::new(ptr::null_mut()) };
     /// True while on_event runs: `with_hook` refuses re-entry.
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+    /// Bitmask of vietype's own windows currently pausing the Hook.
+    static WINDOW_PAUSED: Cell<u8> = const { Cell::new(0) };
+}
+
+/// True if any of vietype's own editor windows currently pauses the Hook.
+pub fn is_window_paused() -> bool {
+    WINDOW_PAUSED.with(|w| w.get() != 0)
+}
+
+/// Sets or clears a window-pause slot (`PAUSE_SHORTCUTS`, `PAUSE_ENGLISH_WORDS`).
+/// Updates `hook.paused` and resets the composer on transition without ever
+/// modifying `hook.enabled`.
+pub fn set_window_paused(slot: u8, on: bool) {
+    let (prev, next) = WINDOW_PAUSED.with(|w| {
+        let prev = w.get();
+        let next = if on { prev | slot } else { prev & !slot };
+        w.set(next);
+        (prev, next)
+    });
+    let was_paused = prev != 0;
+    let paused = next != 0;
+    if was_paused != paused {
+        with_hook(|h| {
+            h.paused = paused;
+            h.reset();
+        });
+    }
 }
 
 /// True once `start` succeeded.
@@ -196,11 +232,13 @@ fn with_state<R>(f: impl FnOnce(&mut TapState) -> R) -> Option<R> {
     Some(f(unsafe { &mut *p }))
 }
 
-/// A new app came to the front (apps.rs): forget the word, and open the
+/// A new app came to the front (apps.rs): forget the word (while keeping
+/// reopen-word armed), invalidate cached AX element metadata, and open the
 /// Accessibility connection to it now rather than on its first edit.
 pub fn app_switched(pid: i32) {
     with_state(|st| {
-        st.hook.reset();
+        st.hook.on_app_switch();
+        st.ax.invalidate_cache();
         if let Some(us) = st.ax.warm_app(pid) {
             if st.verbose {
                 eprintln!("AX warm-up: pid {} in {} us", pid, us);
@@ -346,8 +384,8 @@ unsafe fn post_outs(st: &TapState, proxy: CGEventTapProxy, original: CGEventRef,
     for o in outs {
         match *o {
             Out::Backspace => post_key(proxy, st.source, 51, &[]),
-            // Keycode 0 with a Unicode string, one character per event pair.
-            Out::Char(c) => post_key(proxy, st.source, 0, c.encode_utf16(&mut [0u16; 2])),
+            // Unassigned keycode with a Unicode string, one character per event pair.
+            Out::Char(c) => post_key(proxy, st.source, UNICODE_KEYCODE, c.encode_utf16(&mut [0u16; 2])),
             Out::Replay => {
                 if !original.is_null() {
                     tag_and_post(proxy, CGEventCreateCopy(original));
@@ -363,43 +401,44 @@ unsafe fn post_outs(st: &TapState, proxy: CGEventTapProxy, original: CGEventRef,
 /// text the probe already read: no second read. Anything else, or an AX
 /// failure, uses the plain key path.
 unsafe fn post_edit(st: &mut TapState, proxy: CGEventTapProxy, original: CGEventRef, outs: &[Out]) {
-    let web = st.ax.web.take();
-    if let (Some(w), Some(r)) = (web, as_replace(outs)) {
-        let t = Instant::now();
-        let range = web_range(w.caret, &w.before, r.delete);
-        let selected = range.is_some_and(|rg| st.ax.select(&w, rg));
-        if st.verbose {
-            let what = match (range, selected) {
-                (None, _) => "caret too close to the start",
-                (Some(_), false) => "selection failed, key path",
-                (Some(_), true) => "selected",
-            };
-            eprintln!(
-                "webkit: delete {} -> {} units: {} ({} us, {} us waiting for Safari)",
-                r.delete,
-                r.text.encode_utf16().count(),
-                what,
-                t.elapsed().as_micros(),
-                st.ax.waited_us
-            );
-        }
-        if selected {
-            for p in after_select(&r) {
-                match p {
-                    Post::Units(u) => post_key(proxy, st.source, 0, &u),
-                    Post::Backspace => post_key(proxy, st.source, 51, &[]),
-                    Post::Replay => post_outs(st, proxy, original, &[Out::Replay]),
-                }
+    if let Some(w) = st.ax.web.take() {
+        if let Some(r) = as_replace(outs) {
+            let t = Instant::now();
+            let range = web_range(w.caret, &w.before, r.delete);
+            let selected = range.is_some_and(|rg| st.ax.select(&w, rg));
+            if st.verbose {
+                let what = match (range, selected) {
+                    (None, _) => "caret too close to the start",
+                    (Some(_), false) => "selection failed, key path",
+                    (Some(_), true) => "selected",
+                };
+                eprintln!(
+                    "webkit: delete {} -> {} units: {} ({} us, {} us waiting for Safari)",
+                    r.delete,
+                    r.text.encode_utf16().count(),
+                    what,
+                    t.elapsed().as_micros(),
+                    st.ax.waited_us
+                );
             }
-            return;
-        }
-        if range.is_none() {
-            // The field does not hold the characters to replace. The key path
-            // is known to corrupt Safari fields, so edit nothing: let the key
-            // through as typed and start a new word.
-            st.hook.reset();
-            post_outs(st, proxy, original, &[Out::Replay]);
-            return;
+            if selected {
+                for p in after_select(&r) {
+                    match p {
+                        Post::Units(u) => post_key(proxy, st.source, UNICODE_KEYCODE, &u),
+                        Post::Backspace => post_key(proxy, st.source, 51, &[]),
+                        Post::Replay => post_outs(st, proxy, original, &[Out::Replay]),
+                    }
+                }
+                return;
+            }
+            if range.is_none() {
+                // The field does not hold the characters to replace. The key path
+                // is known to corrupt Safari fields, so edit nothing: let the key
+                // through as typed and start a new word.
+                st.hook.reset();
+                post_outs(st, proxy, original, &[Out::Replay]);
+                return;
+            }
         }
     }
     post_outs(st, proxy, original, outs);
@@ -448,6 +487,7 @@ unsafe fn handle(st: &mut TapState, proxy: CGEventTapProxy, etype: CGEventType, 
     match etype {
         kCGEventLeftMouseDown | kCGEventRightMouseDown | kCGEventOtherMouseDown => {
             st.hook.on_mouse_down();
+            st.ax.invalidate_cache();
             event
         }
         kCGEventFlagsChanged => {
@@ -480,7 +520,12 @@ unsafe fn handle(st: &mut TapState, proxy: CGEventTapProxy, etype: CGEventType, 
                 if st.hook.is_toggle_key(keycode, alt_only) {
                     return ptr::null_mut();
                 }
-                st.hook.on_autorepeat();
+                // Backspace, Home, PageUp, ForwardDelete, End, PageDown, Arrows.
+                let moves_caret = matches!(keycode, 51 | 115 | 116 | 117 | 119 | 121 | 123..=126);
+                st.hook.on_autorepeat(moves_caret);
+                if moves_caret {
+                    st.ax.last_out = Instant::now();
+                }
                 return event;
             }
             let mut buf = [0u16; 8];
@@ -710,5 +755,28 @@ mod tests {
             assert!(w.check(t, 1.0, 1000.0, false));
             t += DEAF_BACKOFF_MAX_S;
         }
+    }
+
+    #[test]
+    fn unicode_keycode_does_not_collide_with_a() {
+        // Keycode 0 is kVK_ANSI_A; rolling over from 'a' into a tone/modifier key
+        // drops a synthetic keyDown that reuses keycode 0.
+        const {
+            assert!(UNICODE_KEYCODE != 0);
+            assert!(UNICODE_KEYCODE < 0x7F);
+        }
+    }
+
+    #[test]
+    fn window_pause_bitmask_tracks_independent_windows() {
+        assert!(!is_window_paused());
+        set_window_paused(PAUSE_SHORTCUTS, true);
+        assert!(is_window_paused());
+        set_window_paused(PAUSE_ENGLISH_WORDS, true);
+        assert!(is_window_paused());
+        set_window_paused(PAUSE_SHORTCUTS, false);
+        assert!(is_window_paused(), "second window still holds pause");
+        set_window_paused(PAUSE_ENGLISH_WORDS, false);
+        assert!(!is_window_paused());
     }
 }

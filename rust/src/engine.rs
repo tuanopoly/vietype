@@ -1,4 +1,5 @@
 use std::mem::MaybeUninit;
+use std::ops::{Deref, DerefMut};
 
 // Vietnamese input engine. Pure functions, no I/O.
 // process(word, key, method, new_style) takes the word currently on screen and one typed key,
@@ -193,7 +194,97 @@ pub fn is_valid_vietnamese_vchars(w: &[VChar]) -> bool {
     !w.is_empty() && is_valid_vietnamese_core(w)
 }
 
+pub fn is_chat_spelling_vchars(w: &[VChar]) -> bool {
+    !w.is_empty() && is_chat_spelling_core(w)
+}
+
+pub fn with_decomposed_slice<R>(slice: &[char], f: impl FnOnce(&[VChar]) -> R) -> R {
+    with_decomposed(slice, f)
+}
+
 const STACK_CAP: usize = 72;
+
+trait VCharBuf: DerefMut<Target = [VChar]> {
+    fn push(&mut self, v: VChar);
+    fn pop(&mut self) -> Option<VChar>;
+}
+
+impl VCharBuf for Vec<VChar> {
+    #[inline(always)]
+    fn push(&mut self, v: VChar) {
+        Vec::push(self, v);
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<VChar> {
+        Vec::pop(self)
+    }
+}
+
+struct StackVChars {
+    buf: [MaybeUninit<VChar>; STACK_CAP],
+    len: usize,
+}
+
+impl StackVChars {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            buf: [const { MaybeUninit::uninit() }; STACK_CAP],
+            len: 0,
+        }
+    }
+}
+
+impl Deref for StackVChars {
+    type Target = [VChar];
+
+    #[inline(always)]
+    fn deref(&self) -> &[VChar] {
+        // SAFETY: 0..self.len are always initialized.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const VChar, self.len) }
+    }
+}
+
+impl DerefMut for StackVChars {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [VChar] {
+        // SAFETY: 0..self.len are always initialized.
+        unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr() as *mut VChar, self.len) }
+    }
+}
+
+impl VCharBuf for StackVChars {
+    #[inline(always)]
+    fn push(&mut self, v: VChar) {
+        debug_assert!(self.len < STACK_CAP);
+        if self.len < STACK_CAP {
+            self.buf[self.len].write(v);
+            self.len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<VChar> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: self.len was initialized.
+        let v = unsafe { self.buf[self.len].assume_init() };
+        self.buf[self.len].write(VChar::default());
+        Some(v)
+    }
+}
+
+impl Drop for StackVChars {
+    #[inline(always)]
+    fn drop(&mut self) {
+        for slot in &mut self.buf[..self.len] {
+            slot.write(VChar::default());
+        }
+    }
+}
 
 // Decomposes `slice` into a stack buffer (falling back to a Vec only for > 72 chars),
 // runs `f`, and scrubs the initialized prefix to zero before returning.
@@ -394,20 +485,88 @@ pub fn step_in_place(
 // Folds raw keys into their Telex/VNI form in a single buffer with no intermediate strings.
 pub fn fold_into(keys: &[char], method: InputMethod, new_style: bool, out_buf: &mut Vec<char>) {
     let p = digit_prefix(keys);
-    let mut w: Vec<VChar> = Vec::with_capacity(keys.len() - p + 2);
-    for &k in &keys[p..] {
-        step_key(&mut w, k, method, new_style);
-    }
+    let tail = &keys[p..];
     out_buf.clear();
     out_buf.extend_from_slice(&keys[..p]);
-    for &vc in &w {
-        out_buf.push(compose_char(vc));
+    if tail.len() <= STACK_CAP {
+        let mut w = StackVChars::new();
+        for &k in tail {
+            step_key(&mut w, k, method, new_style);
+        }
+        for &vc in w.iter() {
+            out_buf.push(compose_char(vc));
+        }
+    } else {
+        let mut w: Vec<VChar> = Vec::with_capacity(tail.len() + 2);
+        for &k in tail {
+            step_key(&mut w, k, method, new_style);
+        }
+        for &vc in &w {
+            out_buf.push(compose_char(vc));
+        }
+        scrub_vchars(&mut w);
     }
-    scrub_vchars(&mut w);
+}
+
+pub fn count_telex_tone_overwrites(keys: &[char], new_style: bool) -> usize {
+    let p = digit_prefix(keys);
+    let tail = &keys[p..];
+    // Tone overwrite requires at least two Telex tone keys (s/f/r/x/j).
+    let mut tone_keys = 0usize;
+    for &k in tail {
+        if matches!(k.to_ascii_lowercase(), 's' | 'f' | 'r' | 'x' | 'j') {
+            tone_keys += 1;
+            if tone_keys >= 2 {
+                break;
+            }
+        }
+    }
+    if tone_keys < 2 {
+        return 0;
+    }
+
+    fn count_in<B: VCharBuf>(w: &mut B, tail: &[char], new_style: bool) -> usize {
+        let mut overwrites = 0usize;
+        for &k in tail {
+            let lk = if k.is_ascii_uppercase() {
+                k.to_ascii_lowercase()
+            } else {
+                k
+            };
+            let prev_tone = w
+                .iter()
+                .find_map(|vc| if vc.tone != 0 { Some(vc.tone) } else { None })
+                .unwrap_or(0);
+            let done = telex(w, k, new_style);
+            if !done {
+                w.push(lit(k));
+                normalize(w, new_style);
+            } else if matches!(lk, 's' | 'f' | 'r' | 'x' | 'j') && prev_tone != 0 {
+                let new_tone = w
+                    .iter()
+                    .find_map(|vc| if vc.tone != 0 { Some(vc.tone) } else { None })
+                    .unwrap_or(0);
+                if new_tone != 0 && new_tone != prev_tone {
+                    overwrites += 1;
+                }
+            }
+        }
+        overwrites
+    }
+
+    if tail.len() <= STACK_CAP {
+        let mut w = StackVChars::new();
+        count_in(&mut w, tail, new_style)
+    } else {
+        let mut w: Vec<VChar> = Vec::with_capacity(tail.len() + 2);
+        let overwrites = count_in(&mut w, tail, new_style);
+        scrub_vchars(&mut w);
+        overwrites
+    }
 }
 
 #[inline]
-fn step_key(w: &mut Vec<VChar>, key: char, method: InputMethod, new_style: bool) -> bool {
+fn step_key<B: VCharBuf>(w: &mut B, key: char, method: InputMethod, new_style: bool) -> bool {
     let done = match method {
         InputMethod::Telex => telex(w, key, new_style),
         InputMethod::Vni => vni(w, key, new_style),
@@ -458,18 +617,106 @@ pub fn is_chat_spelling(word: &[char]) -> bool {
 }
 
 fn is_chat_spelling_core(w: &[VChar]) -> bool {
+    let n = w.len();
     let mut vs = 0;
     let mut ve = 0;
-    if !parse(w, &mut vs, &mut ve, true, true) || ve == vs {
+    let mut ce = 0;
+    let mut fe = 0;
+    if !parse_full(w, &mut vs, &mut ve, &mut ce, &mut fe, true, true) || ve == vs {
         return false;
     }
-    let tones = w.iter().filter(|vc| vc.tone != 0).count();
+    // If stretched, require at least DRAWN_OUT_MIN (2) extra repeated chars (3+ in all,
+    // e.g. ơiii, gìii, lắmmm), rejecting accidental 2-letter vowel repeats like "zỉi".
+    let stretch = (ve - ce) + (n - fe);
+    if stretch > 0 && stretch < DRAWN_OUT_MIN {
+        return false;
+    }
+    let mut tone = 0u8;
+    let mut tones = 0usize;
+    for i in 0..vs {
+        if w[i].tone != 0 {
+            return false;
+        }
+        if w[i].m != MOD_NONE && !(i == 0 && vs == 1 && w[0].b == 'd' && w[0].m == MOD_STROKE) {
+            return false;
+        }
+    }
+    for vc in &w[ve..n] {
+        if vc.tone != 0 || vc.m != MOD_NONE {
+            return false;
+        }
+    }
+    let mut v_key = 0u32;
+    for vc in &w[vs..ce] {
+        if vc.tone != 0 {
+            tone = vc.tone;
+            tones += 1;
+        }
+        let row = vowel_row_for(vc.b, vc.m);
+        if row < 0 {
+            return false;
+        }
+        v_key = (v_key << 4) | ((row + 1) as u32);
+    }
+    for vc in &w[ce..ve] {
+        if vc.tone != 0 || vc.m != MOD_NONE {
+            return false;
+        }
+    }
     if tones > 1 {
         return false;
     }
     // "nhaa", "saoo", "hoaa": a last vowel typed twice is drawn out, not "nhâ" or "saô".
-    let last = w[w.len() - 1];
+    let last = w[n - 1];
     if tones == 0 && last.m == MOD_CIRC && (last.b == 'a' || ve - vs > 1) {
+        return false;
+    }
+
+    // Enforce valid Vietnamese vowel nuclei (plus chat open-only diphthongs).
+    let flen = fe - ve;
+    let has_final = flen > 0;
+    let vk = vowel_kind(v_key);
+    let is_chat_open = matches!(
+        v_key,
+        x if x == vk2(R_O, R_Y)
+            || x == vk2(R_OO, R_Y)
+            || x == vk2(R_OW, R_Y)
+            || x == vk2(R_E, R_Y)
+            || x == vk2(R_EE, R_Y)
+            || x == vk2(R_E, R_I)
+            || x == vk2(R_EE, R_I)
+            || x == vk2(R_O, R_U)
+            || x == vk2(R_OO, R_U)
+    );
+    if v_key == ((R_O << 4) | R_O) {
+        if !((flen == 1 && (w[ve].b == 'c' || w[ve].b == 'k'))
+            || (flen == 2 && w[ve].b == 'n' && w[ve + 1].b == 'g'))
+        {
+            return false;
+        }
+    } else if (vk & VK_OPEN_OR_CLOSED) != 0 {
+        // valid open or closed
+    } else if (vk & VK_CLOSED_ONLY) != 0 {
+        if !has_final {
+            return false;
+        }
+    } else if (vk & VK_OPEN_ONLY) != 0 || is_chat_open {
+        if has_final {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // Standard stopped finals (c, ch, p, t) cannot take huyen(2), hoi(3), or nga(4).
+    // Tone 0 is allowed only when the nucleus already has a Vietnamese modifier (e.g. "môt", "tiêc").
+    // Chat final 'k' is allowed any tone (e.g. "hoàk", "khók", "đượk").
+    let is_std_stopped = (flen == 1 && (w[ve].b == 'c' || w[ve].b == 'p' || w[ve].b == 't'))
+        || (flen == 2 && w[ve].b == 'c' && w[ve + 1].b == 'h');
+    if is_std_stopped && (tone == 2 || tone == 3 || tone == 4) {
+        return false;
+    }
+    if is_std_stopped && tone == 0 && !w[vs..ce].iter().any(|vc| vc.m != MOD_NONE) {
         return false;
     }
     true
@@ -582,20 +829,21 @@ fn is_valid_vietnamese_core(w: &[VChar]) -> bool {
     }
 
     // Allowed vowel clusters and open/closed syllable constraints.
+    let vk = vowel_kind(v_key);
     if v_key == ((R_O << 4) | R_O) {
         if !((flen == 1 && w[ve].b == 'c') || (flen == 2 && w[ve].b == 'n' && w[ve + 1].b == 'g')) {
             return false;
         }
-    } else if is_open_or_closed_vowel(v_key) {
+    } else if (vk & VK_OPEN_OR_CLOSED) != 0 {
         // Valid with or without a final consonant.
-    } else if is_closed_only_vowel(v_key) {
+    } else if (vk & VK_CLOSED_ONLY) != 0 {
         if !has_final {
             return false;
         }
         if v_key == ((R_Y << 4) | R_EE) && vs != 0 && !(vs == 2 && w[0].b == 'q' && w[1].b == 'u') {
             return false;
         }
-    } else if is_open_only_vowel(v_key) {
+    } else if (vk & VK_OPEN_ONLY) != 0 {
         if has_final {
             return false;
         }
@@ -616,7 +864,7 @@ fn is_valid_vietnamese_core(w: &[VChar]) -> bool {
     if flen == 2
         && w[ve + 1].b == 'h'
         && (w[ve].b == 'c' || w[ve].b == 'n')
-        && !is_palatal_final_vowel(v_key)
+        && (vk & VK_PALATAL) == 0
     {
         return false;
     }
@@ -698,26 +946,6 @@ fn vowel_kind(k: u32) -> u8 {
     }
 }
 
-#[inline]
-fn is_open_or_closed_vowel(k: u32) -> bool {
-    (vowel_kind(k) & VK_OPEN_OR_CLOSED) != 0
-}
-
-#[inline]
-fn is_closed_only_vowel(k: u32) -> bool {
-    (vowel_kind(k) & VK_CLOSED_ONLY) != 0
-}
-
-#[inline]
-fn is_open_only_vowel(k: u32) -> bool {
-    (vowel_kind(k) & VK_OPEN_ONLY) != 0
-}
-
-#[inline]
-fn is_palatal_final_vowel(k: u32) -> bool {
-    (vowel_kind(k) & VK_PALATAL) != 0
-}
-
 fn is_disallowed_after_qu(w: &[VChar], s: usize, len: usize) -> bool {
     if len == 2 {
         matches!(
@@ -768,7 +996,7 @@ fn vowel_row_for(b: char, m: u8) -> i32 {
     }
 }
 
-fn telex(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
+fn telex<B: VCharBuf>(w: &mut B, key: char, ns: bool) -> bool {
     let lk = if key.is_ascii_uppercase() {
         key.to_ascii_lowercase()
     } else {
@@ -790,7 +1018,7 @@ fn telex(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
     }
 }
 
-fn vni(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
+fn vni<B: VCharBuf>(w: &mut B, key: char, ns: bool) -> bool {
     match key {
         '1' => apply_tone(w, 1, key, ns),
         '2' => apply_tone(w, 2, key, ns),
@@ -813,7 +1041,7 @@ fn vni(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
     }
 }
 
-fn apply_tone(w: &mut Vec<VChar>, tone: u8, key: char, ns: bool) -> bool {
+fn apply_tone<B: VCharBuf>(w: &mut B, tone: u8, key: char, ns: bool) -> bool {
     let n = w.len();
     let mut vs = 0;
     let mut ve = 0;
@@ -855,7 +1083,7 @@ fn apply_tone(w: &mut Vec<VChar>, tone: u8, key: char, ns: bool) -> bool {
     true
 }
 
-fn apply_circ(w: &mut Vec<VChar>, target: char, key: char, ns: bool) -> bool {
+fn apply_circ<B: VCharBuf>(w: &mut B, target: char, key: char, ns: bool) -> bool {
     let mut vs = 0;
     let mut ve = 0;
     if !parse(w, &mut vs, &mut ve, false, false) || ve == vs {
@@ -888,7 +1116,7 @@ fn apply_circ(w: &mut Vec<VChar>, target: char, key: char, ns: bool) -> bool {
     true
 }
 
-fn apply_breve(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
+fn apply_breve<B: VCharBuf>(w: &mut B, key: char, ns: bool) -> bool {
     let mut vs = 0;
     let mut ve = 0;
     if !parse(w, &mut vs, &mut ve, false, false) || ve == vs {
@@ -915,7 +1143,7 @@ fn apply_breve(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
     true
 }
 
-fn apply_w(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
+fn apply_w<B: VCharBuf>(w: &mut B, key: char, ns: bool) -> bool {
     let mut vs = 0;
     let mut ve = 0;
     if !parse(w, &mut vs, &mut ve, false, false) {
@@ -936,7 +1164,7 @@ fn apply_w(w: &mut Vec<VChar>, key: char, ns: bool) -> bool {
     apply_horn(w, vs, ve, key, true, ns)
 }
 
-fn apply_horn(w: &mut Vec<VChar>, vs: usize, ve: usize, key: char, telex: bool, ns: bool) -> bool {
+fn apply_horn<B: VCharBuf>(w: &mut B, vs: usize, ve: usize, key: char, telex: bool, ns: bool) -> bool {
     let n = w.len();
     for i in vs..ve.saturating_sub(1) {
         if w[i].b == 'u' && w[i + 1].b == 'o' {
@@ -982,7 +1210,7 @@ fn apply_horn(w: &mut Vec<VChar>, vs: usize, ve: usize, key: char, telex: bool, 
     true
 }
 
-fn apply_stroke(w: &mut Vec<VChar>, key: char) -> bool {
+fn apply_stroke<B: VCharBuf>(w: &mut B, key: char) -> bool {
     let n = w.len();
     if n == 0 {
         return false;
@@ -1014,6 +1242,9 @@ fn apply_stroke(w: &mut Vec<VChar>, key: char) -> bool {
 }
 
 fn normalize(w: &mut [VChar], ns: bool) -> bool {
+    if !w.iter().any(|vc| vc.tone != 0 || vc.m == MOD_HORN) {
+        return false;
+    }
     let n = w.len();
     let mut vs = 0;
     let mut ve = 0;

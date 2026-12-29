@@ -23,3 +23,6 @@ lto = true
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
+
+[profile.release.package.vietype]
+opt-level = 3

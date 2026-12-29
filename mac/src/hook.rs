@@ -97,6 +97,14 @@ pub trait FieldProbe {
     /// check itself; a probe may retry while it fails, because the app can
     /// still be processing the keys that went before.
     fn field(&mut self, app: i64, want: usize, agrees: &dyn Fn(&str) -> bool) -> Field;
+
+    /// Returns the word immediately before the caret when the caret sits at a
+    /// word end (no selection, letter before the caret, no letter right after
+    /// it). Called once after a click, arrow key, or multi-word backspace so a
+    /// forgotten tone/mark key can edit the word.
+    fn word_before_caret(&mut self, _app: i64) -> Option<String> {
+        None
+    }
 }
 
 /// Knows nothing: the old behaviour (no check, filler always). Dry run uses it.
@@ -260,6 +268,9 @@ pub struct Hook {
     screen: Vec<char>,
     /// The field disagreed with `screen`: leave the rest of this word alone.
     blind: bool,
+    /// Caret moved via click, navigation key, or backspacing past an empty
+    /// buffer: on the next letter, ask the probe for a word at the caret.
+    caret_moved: bool,
     /// Edits dropped because the field disagreed.
     pub rejected: u32,
     /// Edits dropped because the field takes a password.
@@ -292,6 +303,7 @@ impl Hook {
             last_tap: None,
             screen: Vec::with_capacity(SCREEN_MAX + 8),
             blind: false,
+            caret_moved: false,
             rejected: 0,
             passwords: 0,
         }
@@ -308,6 +320,7 @@ impl Hook {
         self.screen.fill('\0');
         self.screen.clear();
         self.blind = false;
+        self.caret_moved = false;
     }
 
     /// After the tap was disabled and re-enabled: forget everything, like
@@ -328,22 +341,33 @@ impl Hook {
         }
         self.tap_clean = false;
         self.reset();
+        self.caret_moved = true;
+    }
+
+    /// Another app came to the front: forget the current word, while keeping
+    /// reopen-word armed so a tone/mark key can edit the word at the caret.
+    pub fn on_app_switch(&mut self) {
+        self.reset();
+        self.caret_moved = true;
     }
 
     /// An autorepeat key-down (kCGKeyboardEventAutorepeat = 1): the key is
     /// held. Cocoa text views drop repeats while press-and-hold (the accent
     /// menu) is on, which is the default; Terminal inserts them. The composer
     /// cannot know which, so it forgets the word and the tap passes the event
-    /// through untouched. Windows has no such split (a low-level hook sees
-    /// repeats as plain key-downs and every app inserts them), so it feeds
-    /// them to the composer instead.
-    pub fn on_autorepeat(&mut self) {
+    /// through untouched. `moves_caret` is true for navigation/delete keys
+    /// (Backspace, ForwardDelete, Arrows, Home/End, PageUp/PageDown) so a
+    /// following tone/mark key can reopen the word at the caret. Windows has
+    /// no such split (a low-level hook sees repeats as plain key-downs and
+    /// every app inserts them), so it feeds them to the composer instead.
+    pub fn on_autorepeat(&mut self, moves_caret: bool) {
         if self.ctrl_down || self.shift_down {
             self.combo_dirty = true;
             self.combo_armed = false;
         }
         self.tap_clean = false;
         self.reset();
+        self.caret_moved = moves_caret;
     }
 
     #[cfg(test)]
@@ -477,8 +501,10 @@ impl Hook {
             return Decision::Pass;
         }
         if k.app != self.last_app {
+            let keep_moved = self.caret_moved;
             self.reset();
             self.last_app = k.app;
+            self.caret_moved = keep_moved;
         }
         if k.secure {
             self.reset();
@@ -486,6 +512,7 @@ impl Hook {
         }
         if k.shortcut {
             self.reset();
+            self.caret_moved = true;
             return Decision::Pass;
         }
         match k.key {
@@ -508,19 +535,46 @@ impl Hook {
                 Decision::Pass
             }
             Key::Backspace => {
+                let was_empty = self.composer.word_length() == 0;
                 let e = self.composer.backspace();
+                self.caret_moved = was_empty && self.composer.word_length() == 0;
                 self.decide(e, k.key, false, p)
             }
             Key::Text(c) if c.is_ascii_alphanumeric() => {
+                if self.caret_moved && self.composer.word_length() == 0 {
+                    self.caret_moved = false;
+                    if let Some(word) = p.word_before_caret(self.last_app) {
+                        if self.composer.reopen_word(&word) {
+                            self.screen.fill('\0');
+                            self.screen.clear();
+                            self.screen.extend(word.chars());
+                        }
+                    }
+                } else {
+                    self.caret_moved = false;
+                }
                 let e = self.composer.letter(c);
                 self.decide(e, k.key, false, p)
             }
-            Key::Text(' ') => self.word_end(' ', k.key, p),
-            Key::Return => self.word_end('\n', k.key, p),
-            Key::Tab => self.word_end('\t', k.key, p),
-            Key::Text(c) if c.is_ascii_punctuation() => self.word_end(separator(c), k.key, p),
+            Key::Text(' ') => {
+                self.caret_moved = false;
+                self.word_end(' ', k.key, p)
+            }
+            Key::Return => {
+                self.caret_moved = false;
+                self.word_end('\n', k.key, p)
+            }
+            Key::Tab => {
+                self.caret_moved = false;
+                self.word_end('\t', k.key, p)
+            }
+            Key::Text(c) if c.is_ascii_punctuation() => {
+                self.caret_moved = false;
+                self.word_end(separator(c), k.key, p)
+            }
             _ => {
                 self.reset();
+                self.caret_moved = true;
                 Decision::Pass
             }
         }
@@ -830,7 +884,7 @@ pub fn run_script(hook: &mut Hook, steps: &[Step], trace: bool) -> Sim {
                 }
                 flags(hook, &mut sim, Mods::default(), t + 40, app, secure);
             }
-            Step::Repeat => hook.on_autorepeat(),
+            Step::Repeat => hook.on_autorepeat(false),
             Step::SwitchApp => app += 1,
             Step::Secure(on) => secure = on,
         }
@@ -1204,7 +1258,7 @@ mod tests {
         let mut h = Hook::new(InputMethod::Telex, Some(model()));
         let k = |key| KeyIn { key, shortcut: false, app: 1, secure: false, ..KeyIn::default() };
         assert_eq!(h.handle_key(k(Key::Text('a'))), Decision::Pass);
-        h.on_autorepeat();
+        h.on_autorepeat(false);
         // Without the reset this second "a" would make "â".
         assert_eq!(h.handle_key(k(Key::Text('a'))), Decision::Pass);
         assert_eq!(h.handle_key(k(Key::Text(' '))), Decision::Pass);
@@ -1229,7 +1283,7 @@ mod tests {
         let both = Mods { ctrl: true, shift: true, ..Mods::default() };
         assert_eq!(h.on_flags(ctrl, 0, 1, false), ModEvent::Nothing);
         assert_eq!(h.on_flags(both, 40, 1, false), ModEvent::Nothing);
-        h.on_autorepeat();
+        h.on_autorepeat(false);
         assert_eq!(h.on_flags(ctrl, 80, 1, false), ModEvent::Nothing);
         assert_eq!(h.on_flags(Mods::default(), 120, 1, false), ModEvent::Nothing);
         assert!(h.enabled);
@@ -1579,5 +1633,88 @@ mod tests {
         assert_eq!(h.on_flags(shift, 30, 1, false), ModEvent::Nothing);
         assert_eq!(h.on_flags(none, 40, 1, false), ModEvent::Nothing);
         assert!(h.enabled, "Ctrl+Shift+Click must not toggle Vietnamese");
+    }
+
+    #[test]
+    fn reopen_word_after_click_or_arrow_and_backspace_across_space() {
+        // Backspace across space works even without a FieldProbe.
+        assert_eq!(telex("dduowc {bs}j "), "được ");
+
+        // Clicking or arrowing back to the end of "đươc" re-opens it via FieldProbe.
+        struct CaretProbe {
+            before: String,
+            reopen: Option<String>,
+        }
+        impl FieldProbe for CaretProbe {
+            fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+                Field { before: Some(self.before.clone()), autocomplete: Some(false), replace: false, password: false }
+            }
+            fn word_before_caret(&mut self, _app: i64) -> Option<String> {
+                self.reopen.clone()
+            }
+        }
+
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut p = CaretProbe { before: "được vs đươc".into(), reopen: Some("đươc".into()) };
+        h.on_mouse_down();
+        let d = h.handle_key_with(KeyIn { key: Key::Text('j'), app: 1, ..KeyIn::default() }, &mut p);
+        assert_eq!(d, Decision::Swallow(vec![Out::Backspace, Out::Backspace, Out::Char('ợ'), Out::Char('c')]));
+
+        // Arrowing to a mid-word position returns None from word_before_caret: untouched.
+        let mut p_mid = CaretProbe { before: "ti".into(), reopen: None };
+        let _ = h.handle_key_with(KeyIn { key: Key::Other, app: 1, ..KeyIn::default() }, &mut p_mid);
+        let d = h.handle_key_with(KeyIn { key: Key::Text('s'), app: 1, ..KeyIn::default() }, &mut p_mid);
+        assert_eq!(d, Decision::Pass);
+    }
+
+    #[test]
+    fn autorepeat_nav_shortcut_and_app_switch_preserve_caret_moved() {
+        struct ReopenProbe {
+            before: String,
+            word: String,
+            asked: usize,
+        }
+        impl FieldProbe for ReopenProbe {
+            fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+                Field { before: Some(self.before.clone()), autocomplete: Some(false), replace: false, password: false }
+            }
+            fn word_before_caret(&mut self, _app: i64) -> Option<String> {
+                self.asked += 1;
+                Some(self.word.clone())
+            }
+        }
+
+        // Autorepeat of a letter must NOT reopen the word.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut p = ReopenProbe { before: "đươc".into(), word: "đươc".into(), asked: 0 };
+        h.on_autorepeat(false);
+        assert_eq!(h.handle_key_with(KeyIn { key: Key::Text('j'), app: 1, ..KeyIn::default() }, &mut p), Decision::Pass);
+        assert_eq!(p.asked, 0);
+
+        // Autorepeat of a navigation/delete key (e.g. held Left arrow or Backspace) DOES reopen.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut p = ReopenProbe { before: "đươc".into(), word: "đươc".into(), asked: 0 };
+        h.on_autorepeat(true);
+        let d = h.handle_key_with(KeyIn { key: Key::Text('j'), app: 1, ..KeyIn::default() }, &mut p);
+        assert_eq!(p.asked, 1);
+        assert_eq!(d, Decision::Swallow(vec![Out::Backspace, Out::Backspace, Out::Char('ợ'), Out::Char('c')]));
+
+        // Shortcut navigation (Option+Left, Cmd+Right, Option+Backspace, Ctrl+E) preserves caret_moved.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut p = ReopenProbe { before: "đươc".into(), word: "đươc".into(), asked: 0 };
+        let nav_shortcut = KeyIn { key: Key::Other, shortcut: true, app: 1, ..KeyIn::default() };
+        assert_eq!(h.handle_key_with(nav_shortcut, &mut p), Decision::Pass);
+        let d = h.handle_key_with(KeyIn { key: Key::Text('j'), app: 1, ..KeyIn::default() }, &mut p);
+        assert_eq!(p.asked, 1);
+        assert_eq!(d, Decision::Swallow(vec![Out::Backspace, Out::Backspace, Out::Char('ợ'), Out::Char('c')]));
+
+        // App switch sets caret_moved and keeps it across the new app's first key.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let _ = h.handle_key(KeyIn { key: Key::Text('a'), app: 1, ..KeyIn::default() });
+        h.on_app_switch();
+        let mut p = ReopenProbe { before: "đươc".into(), word: "đươc".into(), asked: 0 };
+        let d = h.handle_key_with(KeyIn { key: Key::Text('j'), app: 2, ..KeyIn::default() }, &mut p);
+        assert_eq!(p.asked, 1);
+        assert_eq!(d, Decision::Swallow(vec![Out::Backspace, Out::Backspace, Out::Char('ợ'), Out::Char('c')]));
     }
 }

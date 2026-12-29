@@ -106,6 +106,7 @@ pub const GWLP_USERDATA: i32 = -21;
 pub const ES_PASSWORD: i32 = 0x20;
 pub const EM_GETSEL: u32 = 0x00B0;
 pub const EM_GETLIMITTEXT: u32 = 0x00D5;
+pub const SMTO_BLOCK: u32 = 0x0001;
 pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
 
 pub const SM_CXSCREEN: i32 = 0;

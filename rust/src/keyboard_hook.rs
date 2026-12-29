@@ -3,7 +3,7 @@
 // Dropped at every mouse click, arrow key, shortcut or window change.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,9 +30,35 @@ const DRAWS_OWN_CONTROLS: i32 = 2;
 static GLOBAL_KEY_HOOK: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 static GLOBAL_MOUSE_HOOK: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 static GLOBAL_CLOSED: AtomicBool = AtomicBool::new(false);
+static LAST_KEY_TICK: AtomicI32 = AtomicI32::new(0);
+static LAST_MOUSE_TICK: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     static ACTIVE_HOOK: Cell<*mut KeyboardHook> = const { Cell::new(std::ptr::null_mut()) };
+    static IN_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct HookGuard;
+
+impl HookGuard {
+    #[inline]
+    fn enter() -> Option<Self> {
+        IN_HOOK.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for HookGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_HOOK.with(|flag| flag.set(false));
+    }
 }
 
 pub fn unhook_global() {
@@ -91,8 +117,6 @@ pub struct KeyboardHook {
     waited_out: bool,
     cls_buf: [u16; 128],
 
-    last_key_tick: i32,
-    last_mouse_tick: i32,
     check: HookWatch,
     pub reinstalls: i32,
     pub removed: i32,
@@ -152,8 +176,6 @@ impl KeyboardHook {
             waited_out: false,
             cls_buf: [0; 128],
 
-            last_key_tick: 0,
-            last_mouse_tick: 0,
             check: HookWatch::new(),
             reinstalls: 0,
             removed: 0,
@@ -258,8 +280,8 @@ impl KeyboardHook {
             GLOBAL_KEY_HOOK.store(kh, Ordering::SeqCst);
             GLOBAL_MOUSE_HOOK.store(mh, Ordering::SeqCst);
             let now = win32::GetTickCount() as i32;
-            self.last_key_tick = now;
-            self.last_mouse_tick = now;
+            LAST_KEY_TICK.store(now, Ordering::Relaxed);
+            LAST_MOUSE_TICK.store(now, Ordering::Relaxed);
             self.check.started(now);
         }
         Ok(())
@@ -270,10 +292,12 @@ impl KeyboardHook {
             return HookWatch::NONE;
         }
         let now = unsafe { win32::GetTickCount() as i32 };
-        let seen = if self.last_key_tick.wrapping_sub(self.last_mouse_tick) > 0 {
-            self.last_key_tick
+        let last_key_tick = LAST_KEY_TICK.load(Ordering::Relaxed);
+        let last_mouse_tick = LAST_MOUSE_TICK.load(Ordering::Relaxed);
+        let seen = if last_key_tick.wrapping_sub(last_mouse_tick) > 0 {
+            last_key_tick
         } else {
-            self.last_mouse_tick
+            last_mouse_tick
         };
         let mut info = win32::LASTINPUTINFO { cbSize: 8, dwTime: 0 };
         let input = unsafe {
@@ -283,7 +307,7 @@ impl KeyboardHook {
                 seen
             }
         };
-        let mut why = self.check.tick(now, input, self.last_key_tick, self.last_mouse_tick);
+        let mut why = self.check.tick(now, input, last_key_tick, last_mouse_tick);
         if why == HookWatch::NONE && self.broken {
             why = HookWatch::UNSEEN;
         }
@@ -319,8 +343,8 @@ impl KeyboardHook {
             if key.is_null() {
                 return;
             }
-            self.last_key_tick = now;
-            self.last_mouse_tick = now;
+            LAST_KEY_TICK.store(now, Ordering::Relaxed);
+            LAST_MOUSE_TICK.store(now, Ordering::Relaxed);
             self.check.installed(now, why, gone);
             self.reinstalls += 1;
             if gone {
@@ -808,7 +832,7 @@ impl KeyboardHook {
                 win32::WM_GETTEXTLENGTH,
                 0,
                 0,
-                win32::SMTO_ABORTIFHUNG,
+                win32::SMTO_ABORTIFHUNG | win32::SMTO_BLOCK,
                 ASK_BOX_MS,
                 &mut count,
             ) == 0
@@ -820,7 +844,7 @@ impl KeyboardHook {
                 win32::EM_GETSEL,
                 0,
                 0,
-                win32::SMTO_ABORTIFHUNG,
+                win32::SMTO_ABORTIFHUNG | win32::SMTO_BLOCK,
                 ASK_BOX_MS,
                 &mut sel,
             ) == 0
@@ -926,7 +950,7 @@ impl KeyboardHook {
                 win32::WM_NULL,
                 0,
                 0,
-                win32::SMTO_ABORTIFHUNG,
+                win32::SMTO_ABORTIFHUNG | win32::SMTO_BLOCK,
                 ms,
                 &mut answer,
             ) != 0
@@ -942,7 +966,7 @@ impl KeyboardHook {
                     win32::WM_NULL,
                     0,
                     0,
-                    win32::SMTO_ABORTIFHUNG,
+                    win32::SMTO_ABORTIFHUNG | win32::SMTO_BLOCK,
                     ms,
                     &mut answer,
                 ) != 0
@@ -1209,7 +1233,7 @@ fn edit_limit(edit: HWND) -> i64 {
             win32::EM_GETLIMITTEXT,
             0,
             0,
-            win32::SMTO_ABORTIFHUNG,
+            win32::SMTO_ABORTIFHUNG | win32::SMTO_BLOCK,
             ASK_BOX_MS,
             &mut limit,
         ) == 0
@@ -1228,14 +1252,16 @@ fn edit_limit(edit: HWND) -> i64 {
 extern "system" fn on_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = ACTIVE_HOOK.with(|c| c.get());
     if !ptr.is_null() {
-        let hook = unsafe { &mut *ptr };
-        hook.last_mouse_tick = unsafe { win32::GetTickCount() as i32 };
+        LAST_MOUSE_TICK.store(unsafe { win32::GetTickCount() as i32 }, Ordering::Relaxed);
         if code >= 0 {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                hook.handle_mouse(wparam as u32);
-            }));
-            if res.is_err() {
-                hook.note_hook_error(ErrorInfo::panic(crash_report::capture_frames()));
+            if let Some(_guard) = HookGuard::enter() {
+                let hook = unsafe { &mut *ptr };
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    hook.handle_mouse(wparam as u32);
+                }));
+                if res.is_err() {
+                    hook.note_hook_error(ErrorInfo::panic(crash_report::capture_frames()));
+                }
             }
         }
     }
@@ -1247,8 +1273,7 @@ extern "system" fn on_key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     if ptr.is_null() {
         return unsafe { win32::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
     }
-    let hook = unsafe { &mut *ptr };
-    hook.last_key_tick = unsafe { win32::GetTickCount() as i32 };
+    LAST_KEY_TICK.store(unsafe { win32::GetTickCount() as i32 }, Ordering::Relaxed);
     if code < 0 {
         return unsafe { win32::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
     }
@@ -1256,6 +1281,10 @@ extern "system" fn on_key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
     if k.dwExtraInfo == OWN_TAG {
         return unsafe { win32::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
     }
+    let Some(_guard) = HookGuard::enter() else {
+        return unsafe { win32::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
+    };
+    let hook = unsafe { &mut *ptr };
     let swallow = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         hook.handle_key(wparam as u32, k)
     })) {

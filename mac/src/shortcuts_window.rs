@@ -54,24 +54,19 @@
 // box ("Gõ") has focus and lets it work in the text box ("Thành"), so
 // people can type the Vietnamese text with vietype itself. This window
 // does the same per line: while it is key and the caret is before the
-// line's `=` (or the line has none yet), the Hook is set aside
-// (tap::with_hook: h.enabled = false and h.paused, so shortcuts typed
-// while Vietnamese is off do not expand either); after the `=` it works as
-// usual. Evidence (live/p3-check.md): with the Hook working everywhere,
-// typing `ko = khoong` and `ddc = ddc` gave `không = không` and `đc = đc`
-// (keys nobody can type); with the pause, `ko = không` and `ddc = đc`.
+// line's `=` (or the line has none yet), it sets its bit in the tap's
+// shared window-pause bitmask (`tap::PAUSE_SHORTCUTS`), which sets
+// `h.paused` without touching `h.enabled` (so toggle hotkeys still flip
+// the real state directly and shortcuts in English mode stay paused); after
+// the `=` it clears its bit so typing works as usual. Evidence
+// (live/p3-check.md): with the Hook working everywhere, typing
+// `ko = khoong` and `ddc = ddc` gave `không = không` and `đc = đc` (keys
+// nobody can type); with the pause, `ko = không` and `ddc = đc`.
 // In the text part Telex and shortcuts behave as in TextEdit, and the
 // tap's Accessibility probe of our own text view took 0.1 to 1.3 ms, so
-// letting it work there costs nothing. While paused:
-// - a state change re-applies the Hook (apply_to_hook): a listener here,
-//   registered after app.rs's, sets it aside again;
-// - Ctrl+Shift flips the paused Hook to on and reports "on", which can be
-//   a no-op for the state. A check on every caret move and every 0.3 s
-//   sees the Hook on while paused and applies what the user meant (the
-//   opposite of the state when it was pressed).
-// When the window closes or another window becomes key, the Hook gets the
-// state's value back. VIETYPE_SHORTCUTS_NO_PAUSE=1 turns the pause off (a
-// test hook for gathering that evidence).
+// letting it work there costs nothing. When the window closes or another
+// window becomes key, its pause bit is cleared. VIETYPE_SHORTCUTS_NO_PAUSE=1
+// turns the pause off (a test hook for gathering that evidence).
 //
 // Dev: `vietype --render-shortcuts-window <file.png>` draws the window
 // (title bar included) to a PNG with AppKit, plus <file>-error.png showing
@@ -638,8 +633,6 @@ thread_local! {
     static UI: Cell<Option<Ui>> = const { Cell::new(None) };
     /// The text when the window was filled from the state (for "changed?").
     static ORIGINAL: RefCell<String> = const { RefCell::new(String::new()) };
-    /// The Hook is set aside (caret in a key part of the key window).
-    static PAUSED: Cell<bool> = const { Cell::new(false) };
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     /// The status line shows the count message (not an error or an import result).
     static COUNT_SHOWN: Cell<bool> = const { Cell::new(false) };
@@ -968,45 +961,10 @@ fn refresh_pause() {
         let key: Bool = msg0(u.window, sel("isKeyWindow"));
         key != NO && pause_allowed() && caret_in_key_part(u.text)
     };
-    set_paused(want);
+    tap::set_window_paused(tap::PAUSE_SHORTCUTS, want);
 }
 
-fn set_paused(p: bool) {
-    let was = PAUSED.with(|c| c.replace(p));
-    if p {
-        check_paused_hook(was);
-    } else if was {
-        let on = state::with(|s| s.enabled);
-        tap::with_hook(|h| {
-            h.enabled = on;
-            h.paused = false;
-            h.reset();
-        });
-    }
-}
-
-/// While paused: keeps the Hook aside. If it is on, Ctrl+Shift flipped it
-/// (from off to on, whatever the state was): apply what the user meant,
-/// the opposite of the state now (see the header).
-fn check_paused_hook(was_paused: bool) {
-    let on = tap::with_hook(|h| {
-        let on = h.enabled;
-        h.paused = true;
-        if on {
-            h.enabled = false;
-            h.reset();
-        }
-        on
-    });
-    if was_paused && on == Some(true) {
-        let want = !state::with(|s| s.enabled);
-        app::defer(move || {
-            state::update(|s| s.set_enabled_by_user(want));
-        });
-    }
-}
-
-/// Once: the state listener and the 0.3 s check (see the header).
+/// Once: the state listener for the count line.
 fn watch() {
     if WATCHING.with(|w| w.replace(true)) {
         return;
@@ -1021,20 +979,6 @@ fn watch() {
                     }
                 }
             });
-        }
-        if PAUSED.with(|p| p.get())
-            && ch.has(Changes::ENABLED | Changes::METHOD | Changes::OPTIONS | Changes::SHORTCUTS | Changes::ENGLISH_WORDS)
-        {
-            tap::with_hook(|h| {
-                h.enabled = false;
-                h.paused = true;
-                h.reset();
-            });
-        }
-    });
-    let _ = app::every(0.3, || {
-        if PAUSED.with(|p| p.get()) {
-            check_paused_hook(true);
         }
     });
 }
@@ -1077,7 +1021,7 @@ extern "C" fn d_should_close(_this: Id, _cmd: Sel, _w: Id) -> Bool {
 }
 
 extern "C" fn d_will_close(_this: Id, _cmd: Sel, _n: Id) {
-    guard("windowWillClose", || set_paused(false))
+    guard("windowWillClose", || tap::set_window_paused(tap::PAUSE_SHORTCUTS, false))
 }
 
 /// The window's own key equivalents (there is no main menu with an Edit

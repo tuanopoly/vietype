@@ -31,6 +31,7 @@ fn small_model() -> Arc<LangModel> {
         ("mĩ", 4.6), ("không", 6.8), ("đi", 6.5), ("nhé", 5.0), ("thử", 5.2),
         ("tôi", 6.5), ("ị", 3.09), ("hát", 5.5), ("thích", 5.5),
         ("bún", 3.9), ("chả", 4.7), ("í", 3.65), ("vô", 5.6), ("đ", 4.54),
+        ("thông", 6.09), ("thư", 5.73),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -146,7 +147,9 @@ fn composer_all_cases() {
         ("khoong ", "không ", true),
         ("em paf ", "em pà ", true),
         ("em pass ", "em pass ", true),
-        ("em ddi is ", "em đi í ", true),
+        // Uncapped emit_en keeps high-frequency English "is" (Zipf 7.2) over rare "í" (3.65)
+        // even inside a Vietnamese line, cutting mixed vi+en errors.
+        ("em ddi is ", "em đi is ", true),
         ("this is ", "this is ", true),
         ("em zaayj ", "em zậy ", true),
         ("em zoo ", "em zô ", true),
@@ -167,7 +170,7 @@ fn composer_all_cases() {
         ("em thongo ", "em thông ", true),
         ("the hw ", "the hw ", true),
         ("em thw ", "em thư ", true),
-        ("k k k k em ddi is ", "k k k k em đi í ", true),
+        ("k k k k em ddi is ", "k k k k em đi is ", true),
         ("em dzad ", "em dzad ", true),
         ("em dzood ", "em dzood ", true),
         ("em ddcdd ", "em đcdd ", true),
@@ -1295,4 +1298,111 @@ fn shortcut_files_round_trip() {
     ]);
     assert_eq!(map.len(), 1);
     assert_eq!(map.get("ko"), Some("không"));
+}
+
+#[test]
+fn reopen_word_and_backspace_across_space() {
+    // Backspacing across the trailing space re-opens the previous word for tone/mark edits.
+    let mut c = new_composer(true);
+    assert_eq!(type_keys(&mut c, "dduowc <j "), "được ");
+    let mut c = new_composer(true);
+    assert_eq!(type_keys(&mut c, "tieeng <s "), "tiếng ");
+    // Two spaces then one backspace still leaves a space before the word: do not reopen.
+    let mut c = new_composer(true);
+    assert_eq!(type_keys(&mut c, "dduowc  <j "), "đươc j ");
+
+    // Direct reopen_word (e.g. after clicking or arrowing back to the end of a word).
+    let mut c = new_composer(true);
+    assert!(c.reopen_word("đươc"));
+    assert_eq!(c.letter('j'), Some(Edit { backspaces: 2, text: "ợc".into() }));
+    assert_eq!(c.word_end(' '), None);
+
+    // Pure ASCII reopened word: Vietnamese edits work, invalid English words stay literal.
+    let mut c = new_composer(true);
+    assert!(c.reopen_word("hoc"));
+    assert_eq!(c.letter('j'), Some(Edit { backspaces: 2, text: "ọc".into() }));
+    assert_eq!(c.word_end(' '), None);
+
+    let mut c = new_composer(true);
+    assert!(c.reopen_word("test"));
+    assert_eq!(c.letter('s'), None);
+    assert_eq!(c.word_end(' '), None);
+
+    // Non-word inputs are rejected.
+    let mut c = new_composer(true);
+    assert!(!c.reopen_word(""));
+    assert!(!c.reopen_word("a b"));
+    assert!(!c.reopen_word("a.b"));
+
+    // Bug fix #3 & #4: backspace across space after glued word must NOT reopen & expand shortcut.
+    let mut c = new_composer(true);
+    assert_eq!(type_keys(&mut c, "google.vn <\n"), "google.vn\n");
+
+    // Bug fix #3: backspace across space after flipped/forced word restores forced state.
+    let mut sm = ShortcutMap::new();
+    sm.insert("as".into(), "ánh sáng".into());
+    let mut c = new_composer(true);
+    c.shortcuts = Some(sm);
+    assert_eq!(type_keys(&mut c, "as^ < "), "as ");
+    let mut c = new_composer(true);
+    assert_eq!(type_keys(&mut c, "as^ <s "), "ass ");
+
+    // Bug fix #3: 64-char word where reopen_word rejects len >= MAX_KEYS must forget_last
+    // so a subsequent flip does not corrupt text across the deleted space.
+    let mut c = new_composer(true);
+    let w64 = format!("{}hair", "1".repeat(60));
+    assert_eq!(
+        type_keys(&mut c, &format!("the best {} <^", w64)),
+        format!("the best {}", w64)
+    );
+
+    // Bug fix #4: reopen_word("vn") + Enter/Space without modifying must not expand shortcut.
+    let mut c = new_composer(true);
+    assert!(c.reopen_word("vn"));
+    assert_eq!(c.word_end('\n'), None);
+    let mut c = new_composer(true);
+    assert!(c.reopen_word("ko"));
+    assert_eq!(c.word_end(' '), None);
+
+    // Bug fix #5: english_backspace after >64-char dropped word must keep dropped=true.
+    let long = "x".repeat(70);
+    assert_eq!(
+        english_type(&mut new_composer(true), &format!("{}<ko ", long)),
+        format!("{}ko ", &long[..69])
+    );
+}
+
+#[test]
+fn tier2_accuracy_and_v2_lookup_regressions() {
+    let model = Arc::new(LangModel::from_resource().expect("load embedded lang-data.bin.gz"));
+    let run = |keys: &str| -> String {
+        let mut c = Composer::new();
+        c.shortcuts = Some(features::default_shortcuts());
+        c.model = Some(model.clone());
+        type_keys(&mut c, keys)
+    };
+
+    // Tier 2-I accuracy improvements
+    assert_eq!(run("Ziri's "), "Ziri's ");
+    assert_eq!(run("em ddi oo too buyts "), "em đi ô tô buýt ");
+    assert_eq!(run("I took the oo too buyts "), "I took the ô tô buýt ");
+    assert_eq!(run("em ddi arms "), "em đi arms ");
+    assert_eq!(run("Did "), "Did ");
+    assert_eq!(run("Mennad and Baya had an amazing day."), "Mennad and Baya had an amazing day.");
+    assert_eq!(run("em dungf API "), "em dùng API ");
+
+    // Engine count_telex_tone_overwrites
+    let chars_of = |s: &str| -> Vec<char> { s.chars().collect() };
+    assert_eq!(engine::count_telex_tone_overwrites(&chars_of("arms"), false), 1);
+    assert_eq!(engine::count_telex_tone_overwrites(&chars_of("tieengs"), false), 0);
+    assert_eq!(engine::count_telex_tone_overwrites(&chars_of("hoafs"), false), 1);
+
+    // Bug fix #1: V2 front-coded EN lookup across varied block offsets (k=0..15)
+    for w in [
+        "the", "and", "computer", "vietnamese", "keyboard", "algorithm", "programming",
+        "zebra", "xylophone", "quantum", "notarealenglishwordxyz", "supercalifragilistic",
+    ] {
+        let expected = w != "notarealenglishwordxyz" && w != "supercalifragilistic";
+        assert_eq!(model.knows_en_str(w), expected, "word={}", w);
+    }
 }
