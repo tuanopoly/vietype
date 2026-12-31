@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use crate::composer::{Composer, Edit};
 use crate::crash_report::{self, ErrorInfo};
 use crate::engine::InputMethod;
-use crate::features::{self, FlipKeyMode, HookWatch, ShortcutMap, ToggleHotkey, WordList};
+use crate::features::{self, BoxSize, FlipKeyMode, HookWatch, ShortcutMap, ToggleHotkey, WordList};
 use crate::lang_model::LangModel;
-use crate::password_watch::PasswordWatch;
+use crate::password_watch::{BrowserSize, PasswordWatch};
 use crate::win32::{self, HHOOK, HKL, HWND, INPUT, KBDLLHOOKSTRUCT, LPARAM, LRESULT, WPARAM};
 
 const OWN_TAG: usize = 0x5654_5950;
@@ -25,6 +25,7 @@ const GLANCE_MS: u32 = 2;
 const NORMAL_CONTROL: i32 = 0;
 const WIN32_PASSWORD: i32 = 1;
 const DRAWS_OWN_CONTROLS: i32 = 2;
+const UNKNOWN_FOCUS: i32 = 3;
 
 // Global atomic hook handles so Crash::fatal can unhook from any thread safely.
 static GLOBAL_KEY_HOOK: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -87,12 +88,15 @@ pub struct KeyboardHook {
     key_hook: HHOOK,
     mouse_hook: HHOOK,
     last_window: HWND,
+    last_key_event: Option<u32>,
     watch: PasswordWatch,
     last_focus: HWND,
     last_focus_top: HWND,
     last_control: HWND,
     focus_is_edit: bool,
     focus_draws_own: bool,
+    focus_chromium: bool,
+    browser_size: BrowserSize,
     focus_adobe: bool,
     focus_by_message: bool,
     focus_thread: u32,
@@ -129,6 +133,12 @@ pub struct KeyboardHook {
     hook_error: Option<ErrorInfo>,
 }
 
+impl Default for KeyboardHook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KeyboardHook {
     pub fn new() -> Self {
         GLOBAL_CLOSED.store(false, Ordering::SeqCst);
@@ -146,12 +156,15 @@ impl KeyboardHook {
             key_hook: std::ptr::null_mut(),
             mouse_hook: std::ptr::null_mut(),
             last_window: std::ptr::null_mut(),
+            last_key_event: None,
             watch: PasswordWatch::new(),
             last_focus: std::ptr::null_mut(),
             last_focus_top: std::ptr::null_mut(),
             last_control: std::ptr::null_mut(),
             focus_is_edit: false,
             focus_draws_own: false,
+            focus_chromium: false,
+            browser_size: BrowserSize::Unrestricted,
             focus_adobe: false,
             focus_by_message: false,
             focus_thread: 0,
@@ -263,18 +276,14 @@ impl KeyboardHook {
         if !self.key_hook.is_null() {
             return Ok(());
         }
-        ACTIVE_HOOK.with(|c| c.set(self as *mut KeyboardHook));
         unsafe {
             let module = win32::GetModuleHandleW(std::ptr::null());
             let kh = win32::SetWindowsHookExW(win32::WH_KEYBOARD_LL, on_key_proc, module, 0);
-            let mh = win32::SetWindowsHookExW(win32::WH_MOUSE_LL, on_mouse_proc, module, 0);
             if kh.is_null() {
-                let err = win32::GetLastError();
-                if !mh.is_null() {
-                    win32::UnhookWindowsHookEx(mh);
-                }
-                return Err(err);
+                return Err(win32::GetLastError());
             }
+            let mh = win32::SetWindowsHookExW(win32::WH_MOUSE_LL, on_mouse_proc, module, 0);
+            ACTIVE_HOOK.with(|c| c.set(self as *mut KeyboardHook));
             self.key_hook = kh;
             self.mouse_hook = mh;
             GLOBAL_KEY_HOOK.store(kh, Ordering::SeqCst);
@@ -300,19 +309,19 @@ impl KeyboardHook {
             last_mouse_tick
         };
         let mut info = win32::LASTINPUTINFO { cbSize: 8, dwTime: 0 };
-        let input = unsafe {
-            if win32::GetLastInputInfo(&mut info) != 0 {
-                info.dwTime as i32
-            } else {
-                seen
-            }
-        };
+        let known = unsafe { win32::GetLastInputInfo(&mut info) } != 0;
+        let input = if known { info.dwTime as i32 } else { seen };
         let mut why = self.check.tick(now, input, last_key_tick, last_mouse_tick);
         if why == HookWatch::NONE && self.broken {
             why = HookWatch::UNSEEN;
         }
         if why != HookWatch::NONE {
-            self.reinstall(now, why, input.wrapping_sub(seen) > 0);
+            // A late timer alone doesn't mean a key was lost. Require an
+            // exact match with the input timestamp (not our processing time)
+            // before keeping a word through a stall.
+            let uncertain = why == HookWatch::STALLED
+                && (!known || self.last_key_event != Some(info.dwTime));
+            self.reinstall(now, why, uncertain || input.wrapping_sub(seen) > 0);
         }
         why
     }
@@ -350,8 +359,11 @@ impl KeyboardHook {
             if gone {
                 self.removed += 1;
             }
-            if HookWatch::forget(why, gone, unseen) {
+            let forget = HookWatch::forget(why, gone, unseen);
+            if forget {
                 self.reset();
+            }
+            if forget || why == HookWatch::STALLED {
                 self.ctrl_down = false;
                 self.shift_down = false;
                 self.combo_armed = false;
@@ -374,6 +386,19 @@ impl KeyboardHook {
         self.watch.focus_moved();
     }
 
+    pub fn foreground_changed(&mut self, foreground: HWND) {
+        if foreground != self.last_window {
+            self.reset();
+            self.dead_key = false;
+            self.last_window = foreground;
+            if self.enabled && !self.paused && !foreground.is_null()
+                && self.class_name(foreground).starts_with("Chrome_")
+            {
+                self.watch.prime_browser(foreground as usize);
+            }
+        }
+    }
+
     fn clear_word(&mut self) {
         self.composer.reset();
         self.last_shift_tap = 0;
@@ -392,13 +417,19 @@ impl KeyboardHook {
             || msg == win32::WM_MBUTTONDOWN
             || msg == win32::WM_XBUTTONDOWN
         {
-            // Ctrl+click is not a Ctrl tap.
+            // A click consumes any held modifiers, including Ctrl+Shift.
+            if self.ctrl_down || self.shift_down {
+                self.combo_dirty = true;
+                self.combo_armed = false;
+            }
+            self.shift_tap_clean = false;
             self.ctrl_tap_clean = false;
             self.reset();
         }
     }
 
     fn handle_key(&mut self, msg: u32, k: KBDLLHOOKSTRUCT) -> bool {
+        self.last_key_event = Some(k.time);
         let vk = k.vkCode;
         let down = msg == win32::WM_KEYDOWN || msg == win32::WM_SYSKEYDOWN;
         let is_ctrl = vk == 0x11 || vk == 0xA2 || vk == 0xA3;
@@ -444,8 +475,10 @@ impl KeyboardHook {
                 }
                 if is_ctrl {
                     self.shift_tap_clean = false;
+                    self.last_shift_tap = 0;
                 } else {
                     self.ctrl_tap_clean = false;
+                    self.last_ctrl_tap = 0;
                 }
             } else {
                 if self.combo_armed && !self.combo_dirty {
@@ -545,13 +578,10 @@ impl KeyboardHook {
         }
 
         let fg = unsafe { win32::GetForegroundWindow() };
-        if fg != self.last_window {
-            self.reset();
-            self.last_window = fg;
-        }
+        self.foreground_changed(fg);
 
         let focus = self.focus_kind(fg);
-        if focus == WIN32_PASSWORD {
+        if matches!(focus, WIN32_PASSWORD | UNKNOWN_FOCUS) {
             self.clear_word();
             return false;
         }
@@ -594,10 +624,10 @@ impl KeyboardHook {
         let ch = map_key(vk, shift);
         let moves_focus = vk == 0x09 || vk == 0x0D;
 
+        self.browser_size = BrowserSize::Unrestricted;
         if focus == DRAWS_OWN_CONTROLS
-            && self.password_check
             && features::asks_about_password(vk, ch, shift, self.composer.word_length())
-            && self.watch.is_password()
+            && self.check_field(fg)
         {
             self.clear_word();
             if moves_focus {
@@ -724,13 +754,11 @@ impl KeyboardHook {
             return;
         }
         let now = unsafe { win32::GetForegroundWindow() };
-        if now != self.last_window {
-            self.reset();
-            self.last_window = now;
-        }
+        self.foreground_changed(now);
         let kind = self.focus_kind(now);
-        if kind == WIN32_PASSWORD
-            || (kind == DRAWS_OWN_CONTROLS && self.password_check && self.watch.is_password())
+        self.browser_size = BrowserSize::Unrestricted;
+        if matches!(kind, WIN32_PASSWORD | UNKNOWN_FOCUS)
+            || (kind == DRAWS_OWN_CONTROLS && self.check_field(now))
         {
             self.clear_word();
         } else if self.focus_by_message && !self.last_focus.is_null() {
@@ -743,26 +771,64 @@ impl KeyboardHook {
         }
     }
 
+    fn check_field(&mut self, window: HWND) -> bool {
+        if !self.focus_chromium {
+            return self.password_check && self.watch.is_password();
+        }
+        let word = self.composer.word_length();
+        let Some(size) = self.watch.field(window as usize, self.password_check, word) else {
+            return true;
+        };
+        if unsafe { win32::GetForegroundWindow() } != window {
+            return true;
+        }
+        self.set_browser_size(size);
+        false
+    }
+
+    fn set_browser_size(&mut self, mut size: BrowserSize) {
+        if let BrowserSize::Limited(ref mut field) = size {
+            // Chromium can report the length before the preceding key. Each
+            // letter in the current Vietnamese word takes one UTF-16 unit.
+            let word = self.composer.word_length() as i64;
+            if word > field.limit {
+                // The limit only became available after a dropped letter.
+                self.clear_word();
+            } else if field.selected == 0 {
+                field.len = field.len.max(word);
+            }
+        }
+        self.browser_size = size;
+    }
+
     fn focus_kind(&mut self, foreground: HWND) -> i32 {
         if foreground.is_null() {
-            return self.no_focus(foreground);
+            return self.no_focus();
         }
         let mut pid = 0u32;
         let thread = unsafe { win32::GetWindowThreadProcessId(foreground, &mut pid) };
         if thread == 0 {
-            return self.no_focus(foreground);
+            return self.no_focus();
         }
         let mut info = win32::GUITHREADINFO {
             cbSize: std::mem::size_of::<win32::GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let focus = unsafe {
-            if win32::GetGUIThreadInfo(thread, &mut info) != 0 {
-                info.hwndFocus
-            } else {
-                std::ptr::null_mut()
+        if unsafe { win32::GetGUIThreadInfo(thread, &mut info) } == 0 {
+            // Classic conhost can reject its window thread ID (error 87).
+            // Thread 0 queries the foreground queue. A different active window
+            // or child focus means the target may have changed under us.
+            const ERROR_INVALID_PARAMETER: u32 = 87;
+            if unsafe { win32::GetLastError() } != ERROR_INVALID_PARAMETER
+                || unsafe { win32::GetGUIThreadInfo(0, &mut info) } == 0
+                || info.hwndActive != foreground
+                || info.hwndFocus != foreground
+                || self.class_name(foreground) != "ConsoleWindowClass"
+            {
+                return self.no_focus();
             }
-        };
+        }
+        let focus = info.hwndFocus;
         if focus != self.last_focus || foreground != self.last_focus_top {
             let same_window = foreground == self.last_focus_top;
             let other_control = same_window
@@ -791,10 +857,16 @@ impl KeyboardHook {
             };
             self.focus_thread = thread;
             let top_cls = self.class_name(foreground);
+            self.focus_chromium = top_cls.starts_with("Chrome_") || cls.starts_with("Chrome_");
             self.focus_draws_own =
                 features::draws_own_controls(&cls) || features::draws_own_controls(&top_cls);
             self.focus_adobe = features::separates_backspaces(&top_cls);
             self.watch.focus_moved();
+            // Chromium can move focus from the frame to a renderer long
+            // after activation. A pending key query takes precedence.
+            if self.focus_chromium && !focus.is_null() && focus != foreground {
+                self.watch.prime_browser(foreground as usize);
+            }
         }
         if self.focus_is_edit
             && (unsafe { win32::GetWindowLongW(focus, win32::GWL_STYLE) } & win32::ES_PASSWORD) != 0
@@ -808,19 +880,27 @@ impl KeyboardHook {
         }
     }
 
-    fn no_focus(&mut self, foreground: HWND) -> i32 {
+    fn no_focus(&mut self) -> i32 {
+        self.dead_key = false;
         self.last_focus = std::ptr::null_mut();
         self.last_control = std::ptr::null_mut();
-        self.last_focus_top = foreground;
+        // The next successful query must rebuild the control metadata, even
+        // when the foreground window hasn't changed and hwndFocus is null.
+        self.last_focus_top = std::ptr::null_mut();
         self.focus_is_edit = false;
         self.focus_draws_own = false;
+        self.focus_chromium = false;
+        self.browser_size = BrowserSize::Unrestricted;
         self.focus_adobe = false;
         self.focus_by_message = false;
         self.focus_limit = 0;
-        NORMAL_CONTROL
+        UNKNOWN_FOCUS
     }
 
-    fn ask_box(&self) -> Option<(i64, i64, i64)> {
+    fn ask_box(&self) -> Option<BoxSize> {
+        if let BrowserSize::Limited(size) = self.browser_size {
+            return Some(size);
+        }
         if self.focus_limit == 0 || self.last_focus.is_null() {
             return None;
         }
@@ -854,15 +934,11 @@ impl KeyboardHook {
         }
         let start = (sel & 0xFFFF) as i64;
         let end = ((sel >> 16) & 0xFFFF) as i64;
-        Some((count as i64, start, end))
+        Some(BoxSize { limit: self.focus_limit, len: count as i64, selected: (end - start).abs() })
     }
 
     fn box_is_full(&self) -> bool {
-        if let Some((len, start, end)) = self.ask_box() {
-            features::box_drops_text(self.focus_limit, len, start, end)
-        } else {
-            false
-        }
+        self.ask_box().is_some_and(BoxSize::full)
     }
 
     fn send_to_box(&mut self, e: Option<&Edit>, replay: Option<KBDLLHOOKSTRUCT>) -> bool {
@@ -870,22 +946,26 @@ impl KeyboardHook {
             return true;
         };
         let asked = self.ask_box();
-        let full = asked
-            .map(|(len, start, end)| features::box_drops_text(self.focus_limit, len, start, end))
-            .unwrap_or(false);
+        let full = asked.is_some_and(BoxSize::full);
         let text_u16_len: usize = ed.text.encode_utf16().count();
         let too_long = asked
-            .map(|(len, start, end)| {
+            .map(|size| {
                 features::box_overflows(
-                    self.focus_limit,
-                    len,
-                    (end - start).abs(),
+                    size.limit,
+                    size.len,
+                    size.selected,
                     ed.backspaces as i32,
                     (text_u16_len + if replay.is_some() { 1 } else { 0 }) as i32,
                 )
             })
             .unwrap_or(false);
-        let sent = self.send(Some(ed), replay, full || self.focus_adobe, self.focus_adobe);
+        // A fresh Chromium window may not have exposed the edit field yet.
+        // If a full box rejects the filler, its extra backspace would eat a letter.
+        let no_filler = full || self.focus_adobe || matches!(
+            self.browser_size,
+            BrowserSize::Unknown | BrowserSize::Limited(BoxSize { selected: 0, .. })
+        );
+        let sent = self.send(Some(ed), replay, no_filler, self.focus_adobe);
         if too_long {
             self.clear_word();
         }
@@ -1192,7 +1272,7 @@ impl Drop for KeyboardHook {
         self.unhook();
         self.watch.dispose();
         ACTIVE_HOOK.with(|c| {
-            if c.get() == (self as *mut KeyboardHook) {
+            if std::ptr::eq(c.get(), self) {
                 c.set(std::ptr::null_mut());
             }
         });
@@ -1301,5 +1381,56 @@ extern "system" fn on_key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         1
     } else {
         unsafe { win32::CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_browser_follows_the_word_when_the_provider_lags() {
+        let mut hook = KeyboardHook::new();
+        let lagging = BrowserSize::Limited(BoxSize { limit: 3, len: 2, selected: 0 });
+        for c in "tooi".chars() {
+            hook.composer.letter(c);
+        }
+        hook.set_browser_size(lagging);
+        assert!(hook.box_is_full());
+        assert_eq!(hook.composer.word(), "tôi");
+
+        hook.set_browser_size(BrowserSize::Limited(BoxSize { limit: 3, len: 3, selected: 1 }));
+        assert!(!hook.box_is_full());
+        hook.composer.letter('n');
+        hook.set_browser_size(lagging);
+        assert_eq!(hook.composer.word_length(), 0);
+    }
+
+    #[test]
+    fn clicks_cancel_modifier_gestures_and_window_changes_drop_the_word() {
+        let mut hook = KeyboardHook::new();
+        hook.ctrl_down = true;
+        hook.shift_down = true;
+        hook.combo_armed = true;
+        hook.shift_tap_clean = true;
+        hook.ctrl_tap_clean = true;
+        hook.handle_mouse(win32::WM_LBUTTONDOWN);
+        assert!(!hook.combo_armed && hook.combo_dirty);
+        assert!(!hook.shift_tap_clean && !hook.ctrl_tap_clean);
+
+        // No key needs to arrive in the intervening window.
+        let a: HWND = std::ptr::dangling_mut();
+        hook.foreground_changed(a);
+        hook.composer.letter('a');
+        hook.foreground_changed(a);
+        assert_eq!(hook.composer.word_length(), 1);
+        hook.dead_key = true;
+        hook.foreground_changed(std::ptr::null_mut());
+        hook.foreground_changed(a);
+        assert!(!hook.dead_key);
+        assert_eq!(hook.composer.word_length(), 0);
+        hook.last_focus_top = a;
+        assert_eq!(hook.focus_kind(std::ptr::null_mut()), UNKNOWN_FOCUS);
+        assert!(hook.last_focus_top.is_null());
     }
 }

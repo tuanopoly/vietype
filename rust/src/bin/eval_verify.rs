@@ -3,11 +3,11 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use vietype::composer::{Composer, Edit};
-use vietype::engine::{self, InputMethod, LOWER_STR, UPPER_STR};
+use vietype::engine::{self, vowel_index, InputMethod, LOWER_STR, UPPER_STR};
 use vietype::lang_model::LangModel;
 
 const ROW_KEYS: [&str; 12] = ["a", "aw", "aa", "e", "ee", "i", "o", "oo", "ow", "u", "uw", "y"];
@@ -20,19 +20,9 @@ const NO_LETTERS: usize = 3;
 const ENGINE_OTHER: usize = 4;
 const OFF_KEYBOARD: usize = 5;
 
-fn vi_index(c: char) -> Option<(usize, bool)> {
-    if let Some((i, _)) = LOWER_STR.chars().enumerate().find(|&(_, ch)| ch == c) {
-        return Some((i, false));
-    }
-    if let Some((i, _)) = UPPER_STR.chars().enumerate().find(|&(_, ch)| ch == c) {
-        return Some((i, true));
-    }
-    None
-}
-
 fn typeable(run: &str) -> bool {
     run.chars()
-        .all(|c| c.is_ascii_alphabetic() || c == 'đ' || c == 'Đ' || vi_index(c).is_some())
+        .all(|c| c.is_ascii_alphabetic() || c == 'đ' || c == 'Đ' || engine::is_vowel_char(c))
 }
 
 fn has_marks(s: &str) -> bool {
@@ -43,7 +33,7 @@ fn keys_for(run: &str, order: usize) -> String {
     let mut sb = String::with_capacity(run.len() * 2);
     let mut tone = 0usize;
     for c in run.chars() {
-        if let Some((i, up)) = vi_index(c) {
+        if let Some((i, up)) = vowel_index(c) {
             let k = ROW_KEYS[i / 6];
             if up {
                 let mut chs = k.chars();
@@ -76,23 +66,22 @@ fn keys_for(run: &str, order: usize) -> String {
 }
 
 fn engine_only(keys: &str) -> String {
-    let mut w = String::new();
-    for k in keys.chars() {
-        w = engine::process(&w, k, InputMethod::Telex, false);
-    }
-    w
+    let keys: Vec<_> = keys.chars().collect();
+    let mut word = Vec::with_capacity(keys.len());
+    engine::fold_into(&keys, InputMethod::Telex, false, &mut word);
+    word.into_iter().collect()
 }
 
 fn canon(s: &str) -> String {
-    let lower_v: Vec<char> = LOWER_STR.chars().collect();
-    let upper_v: Vec<char> = UPPER_STR.chars().collect();
+    static LOWER: LazyLock<Vec<char>> = LazyLock::new(|| LOWER_STR.chars().collect());
+    static UPPER: LazyLock<Vec<char>> = LazyLock::new(|| UPPER_STR.chars().collect());
     let mut letters = String::with_capacity(s.len());
     let mut tones = String::new();
     for c in s.chars() {
-        match vi_index(c) {
+        match vowel_index(c) {
             None => letters.push(c),
             Some((i, up)) => {
-                letters.push(if up { upper_v[(i / 6) * 6] } else { lower_v[(i / 6) * 6] });
+                letters.push(if up { UPPER[(i / 6) * 6] } else { LOWER[(i / 6) * 6] });
                 if i % 6 != 0 {
                     tones.push((b'0' + (i % 6) as u8) as char);
                 }
@@ -395,20 +384,16 @@ fn bench_word_end(model: &Arc<LangModel>) {
     );
 }
 
-fn read_csv(path: &Path) -> Vec<Vec<String>> {
-    let s = fs::read_to_string(path).expect("read csv");
-    let chars: Vec<char> = s.chars().collect();
+fn csv_rows(s: &str) -> Vec<Vec<String>> {
+    let mut chars = s.trim_start_matches('\u{feff}').chars().peekable();
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut f = String::new();
     let mut quoted = false;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(c) = chars.next() {
         if quoted {
-            if c == '"' && i + 1 < chars.len() && chars[i + 1] == '"' {
+            if c == '"' && chars.next_if_eq(&'"').is_some() {
                 f.push('"');
-                i += 1;
             } else if c == '"' {
                 quoted = false;
             } else {
@@ -419,16 +404,16 @@ fn read_csv(path: &Path) -> Vec<Vec<String>> {
         } else if c == ',' {
             row.push(std::mem::take(&mut f));
         } else if c == '\n' || c == '\r' {
-            if c == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' {
-                i += 1;
+            if c == '\r' {
+                chars.next_if_eq(&'\n');
             }
             row.push(std::mem::take(&mut f));
             rows.push(std::mem::take(&mut row));
         } else {
             f.push(c);
         }
-        i += 1;
     }
+    assert!(!quoted, "unterminated quoted CSV field");
     if !f.is_empty() || !row.is_empty() {
         row.push(f);
         rows.push(row);
@@ -449,6 +434,7 @@ fn score_public_lines(label: &str, lines: &[String], model: &Arc<LangModel>, ord
     let mut wrong_off = [0usize; 6];
     let mut lines_right_on = 0usize;
     let mut lines_right_off = 0usize;
+    let mut unaligned = 0usize;
     for line in lines {
         let want: Vec<&str> = line.split(' ').collect();
         let (got_on, broken_on) = type_line(line, model, order, true);
@@ -456,31 +442,31 @@ fn score_public_lines(label: &str, lines: &[String], model: &Arc<LangModel>, ord
         let have_on: Vec<&str> = got_on.split(' ').collect();
         let have_off: Vec<&str> = got_off.split(' ').collect();
 
-        if !broken_on && have_on.len() == want.len() {
-            let mut right = true;
-            for i in 0..want.len() {
-                if want[i].is_empty() { continue; }
-                let g = group(want[i], order);
-                total_on[g] += 1;
-                if !tokens_equal(want[i], have_on[i]) {
-                    wrong_on[g] += 1;
-                    if g != OFF_KEYBOARD { right = false; }
-                }
-            }
-            if right { lines_right_on += 1; }
+        // Both modes need the same denominator. Report unusable lines
+        // rather than counting errors from one mode against the other's total.
+        if broken_on || broken_off || have_on.len() != want.len() || have_off.len() != want.len() {
+            unaligned += 1;
+            continue;
         }
-        if !broken_off && have_off.len() == want.len() {
-            let mut right = true;
-            for i in 0..want.len() {
-                if want[i].is_empty() { continue; }
-                let g = group(want[i], order);
-                if !tokens_equal(want[i], have_off[i]) {
-                    wrong_off[g] += 1;
-                    if g != OFF_KEYBOARD { right = false; }
-                }
+        let (mut right_on, mut right_off) = (true, true);
+        for (i, word) in want.iter().enumerate() {
+            if word.is_empty() { continue; }
+            let g = group(word, order);
+            total_on[g] += 1;
+            if !tokens_equal(word, have_on[i]) {
+                wrong_on[g] += 1;
+                if g != OFF_KEYBOARD { right_on = false; }
             }
-            if right { lines_right_off += 1; }
+            if !tokens_equal(word, have_off[i]) {
+                wrong_off[g] += 1;
+                if g != OFF_KEYBOARD { right_off = false; }
+            }
         }
+        lines_right_on += usize::from(right_on);
+        lines_right_off += usize::from(right_off);
+    }
+    if unaligned > 0 {
+        eprintln!("run-public-text ({label}) | {unaligned} broken or misaligned lines excluded from word totals");
     }
     let t: usize = total_on[..=NO_LETTERS].iter().sum();
     let a: usize = wrong_on[..=NO_LETTERS].iter().sum();
@@ -519,7 +505,7 @@ fn bench_composer_apples_to_apples(root: &Path, model: &Arc<LangModel>) {
         let rows = if vni { &row_vni } else { &row_telex };
         let tones = if vni { &tone_vni } else { &tone_telex };
         for c in word.chars() {
-            if let Some((idx, up)) = vi_index(c) {
+            if let Some((idx, up)) = vowel_index(c) {
                 let k = rows[idx / 6];
                 if up {
                     let mut chs = k.chars();
@@ -563,7 +549,7 @@ fn bench_composer_apples_to_apples(root: &Path, model: &Arc<LangModel>) {
                     if c.is_ascii_alphanumeric() {
                         list.push(Ev { kind: 0, ch: c });
                         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        if ((rng >> 33) % 35) == 0 {
+                        if (rng >> 33).is_multiple_of(35) {
                             list.push(Ev { kind: 0, ch: 'x' });
                             list.push(Ev { kind: 2, ch: '\0' });
                         }
@@ -688,14 +674,15 @@ fn bench_composer_apples_to_apples(root: &Path, model: &Arc<LangModel>) {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') { continue; }
         lines_count += 1;
-        let (got, _) = type_line(line, model, 0, true);
+        let (got, broken) = type_line(line, model, 0, true);
         let want_w: Vec<&str> = line.split_whitespace().collect();
         let got_w: Vec<&str> = got.split_whitespace().collect();
-        for (w, g) in want_w.iter().zip(got_w.iter()) {
+        let aligned = !broken && got_w.len() == want_w.len();
+        for (i, w) in want_w.iter().enumerate() {
             let k = keys_for(w, 0);
             if engine_only(&k) != k {
                 decisions += 1;
-                if !tokens_equal(w, g) {
+                if !aligned || !tokens_equal(w, got_w[i]) {
                     wrong += 1;
                 }
             }
@@ -718,7 +705,8 @@ fn main() {
     let model = Arc::new(LangModel::from_resource().expect("load embedded tables"));
     println!("Table load time: {:.2} ms", t_load.elapsed().as_secs_f64() * 1000.0);
 
-    let root = Path::new("..");
+    // Support both the repository root and the Rust crate as working directories.
+    let root = if Path::new("eval").is_dir() { Path::new(".") } else { Path::new("..") };
     if bench_only {
         bench_composer_apples_to_apples(root, &model);
         return;
@@ -726,6 +714,8 @@ fn main() {
     let tuning = root.join("eval").join("m1").join("tuning.tsv");
     if tuning.exists() {
         run_m1(&tuning, &model);
+    } else {
+        eprintln!("M1 skipped, missing {}", tuning.display());
     }
 
     let vn_dir = root.join("scratch").join("public-text").join("vilexnorm");
@@ -734,7 +724,7 @@ fn main() {
         let mut original = Vec::new();
         let mut normalized = Vec::new();
         for f in &files {
-            let rows = read_csv(f);
+            let rows = csv_rows(&fs::read_to_string(f).expect("read csv"));
             let co = rows[0].iter().position(|c| c == "original").unwrap();
             let cn = rows[0].iter().position(|c| c == "normalized").unwrap();
             for r in &rows[1..] {
@@ -761,4 +751,27 @@ fn main() {
     }
 
     bench_word_end(&model);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_public_text_and_non_ascii_headers() {
+        let rows = csv_rows("\u{feff}original,normalized\r\n\"a,\"\"b\"\"\",\"được\nrồi\"\r\nko,không");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], ["original", "normalized"]);
+        assert_eq!(rows[1], ["a,\"b\"", "được\nrồi"]);
+        assert_eq!(rows[2], ["ko", "không"]);
+    }
+
+    #[test]
+    fn vowel_positions_match_the_reference_alphabets() {
+        for (alphabet, upper) in [(LOWER_STR, false), (UPPER_STR, true)] {
+            for (index, vowel) in alphabet.chars().enumerate() {
+                assert_eq!(vowel_index(vowel), Some((index, upper)));
+            }
+        }
+    }
 }

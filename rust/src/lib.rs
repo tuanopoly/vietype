@@ -9,6 +9,8 @@ pub mod update_check;
 pub mod usage;
 
 #[cfg(windows)]
+mod browser_field;
+#[cfg(windows)]
 pub mod keyboard_hook;
 #[cfg(windows)]
 pub mod shortcuts_dialog;

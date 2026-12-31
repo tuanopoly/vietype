@@ -213,7 +213,8 @@ pub struct Composer {
     last_fixable: bool,
     last_locked: bool,
     last_sep: char,
-    last_glued: bool,
+    // Removing the space would join new keys to a token we cannot safely reopen.
+    untracked_before_space: bool,
     last_forced: bool,
     last_was_allcaps_vi: bool,
     last_strong_vi: bool,
@@ -232,9 +233,27 @@ impl Default for Composer {
     }
 }
 
+impl Drop for Composer {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
 fn scrub_vec(v: &mut Vec<char>) {
     v.fill('\0');
     v.clear();
+}
+
+fn scrub_pop<T: Default>(v: &mut Vec<T>) {
+    // A later reset only wipes the live prefix of each buffer.
+    if let Some(last) = v.last_mut() {
+        *last = T::default();
+        v.pop();
+    }
+}
+
+fn can_reopen(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, 'đ' | 'Đ') || engine::is_vowel_char(c)
 }
 
 impl Composer {
@@ -272,7 +291,7 @@ impl Composer {
             last_fixable: false,
             last_locked: false,
             last_sep: ' ',
-            last_glued: false,
+            untracked_before_space: false,
             last_forced: false,
             last_was_allcaps_vi: false,
             last_strong_vi: false,
@@ -325,7 +344,7 @@ impl Composer {
         self.last_fixable = false;
         self.last_locked = false;
         self.last_sep = ' ';
-        self.last_glued = false;
+        self.untracked_before_space = false;
         self.last_forced = false;
         self.last_was_allcaps_vi = false;
         self.last_strong_vi = false;
@@ -336,29 +355,51 @@ impl Composer {
         lang_model::scrub();
     }
 
+    /// The caret is inside an existing token, but there is no safe word to
+    /// reopen. Keep new letters from acting as a standalone shortcut.
+    pub fn resume_inside_token(&mut self) {
+        self.reset();
+        self.glued = true;
+    }
+
     /// Loads an existing word right before the caret (e.g. after backspacing
     /// across a space, or clicking/arrowing back to a word's end) so the next
     /// tone/mark key can edit it. Returns true if loaded.
     pub fn reopen_word(&mut self, word: &str) -> bool {
-        let len = word.chars().count();
-        if len == 0 || len >= MAX_KEYS {
+        if word.is_empty() || word.chars().take(MAX_KEYS).count() >= MAX_KEYS {
             return false;
         }
-        if !word.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit()) {
+        if !word.chars().all(can_reopen) {
             return false;
         }
         self.clear_word();
         self.forget_last();
+        self.word_buf.extend(word.chars());
+        self.finish_reopen();
+        true
+    }
+
+    fn finish_reopen(&mut self) {
         self.glued = false;
         self.reopened_unmodified = true;
-        self.word_buf.extend(word.chars());
         self.raw_buf.extend_from_slice(&self.word_buf);
         self.digit_prefix = engine::digit_prefix(&self.word_buf);
         engine::decompose_slice_into(&self.word_buf[self.digit_prefix..], &mut self.word_vchars);
         // If the word already carries Vietnamese marks, keep auto-detect from
         // reverting it to raw keys on the next word end.
         self.edited = engine::has_marks_chars(&self.word_buf);
-        true
+    }
+
+    fn modifying_reopened_word(&mut self) {
+        if self.reopened_unmodified {
+            self.reopened_unmodified = false;
+            self.forget_last();
+        }
+    }
+
+    fn accept_next(&mut self) {
+        std::mem::swap(&mut self.word_buf, &mut self.next_buf);
+        scrub_vec(&mut self.next_buf);
     }
 
     pub fn letter(&mut self, ch: char) -> Option<Edit> {
@@ -371,7 +412,7 @@ impl Composer {
             self.dropped = true;
             return None;
         }
-        self.reopened_unmodified = false;
+        self.modifying_reopened_word();
         self.raw_buf.push(ch);
         if self.forced || self.literal {
             self.word_buf.push(ch);
@@ -415,8 +456,7 @@ impl Composer {
         }
 
         let edit = Edit::diff_chars(&self.word_buf, &self.next_buf);
-        self.word_buf.clear();
-        self.word_buf.extend_from_slice(&self.next_buf);
+        self.accept_next();
         edit
     }
 
@@ -425,26 +465,29 @@ impl Composer {
             // Backspacing across the trailing space re-opens the previous word
             // so a forgotten tone/mark key (e.g. "đươc " + Backspace + "j")
             // edits it instead of appending literally.
-            if self.last_sep == ' ' && !self.last_glued && !self.last_out_buf.is_empty() {
-                let prev_forced = self.last_forced;
+            if self.untracked_before_space {
+                self.dropped = true;
+            } else if self.last_sep == ' ' && !self.last_out_buf.is_empty() {
                 let start = self
                     .last_out_buf
                     .iter()
                     .rposition(|&c| c == ' ')
                     .map(|i| i + 1)
                     .unwrap_or(0);
-                let tail: String = self.last_out_buf[start..].iter().collect();
-                if self.reopen_word(&tail) {
-                    self.forced = prev_forced;
-                } else {
-                    self.forget_last();
+                let tail = &self.last_out_buf[start..];
+                if !tail.is_empty() && tail.len() < MAX_KEYS && tail.iter().copied().all(can_reopen) {
+                    self.clear_word();
+                    self.word_buf.extend_from_slice(&self.last_out_buf[start..]);
+                    self.finish_reopen();
+                    self.forced = self.last_forced;
+                    return None;
                 }
-            } else {
-                self.forget_last();
+                self.dropped = true;
             }
+            self.forget_last();
             return None;
         }
-        self.reopened_unmodified = false;
+        self.modifying_reopened_word();
         if self.literal && !self.edited && self.word_buf == self.raw_buf && self.word_buf.len() > 1 {
             let keys_len = self.raw_buf.len() - 1;
             engine::fold_into(
@@ -453,37 +496,46 @@ impl Composer {
                 self.new_style,
                 &mut self.next_buf,
             );
-            if !engine::has_vowel_chars(&self.next_buf)
-                || engine::can_start_vietnamese(&self.next_buf)
-            {
-                let edit = Edit::diff_chars(&self.word_buf, &self.next_buf);
+            // Reuse this decomposition for the next letter, even when the
+            // previous text was passed through literally.
+            let digits = engine::digit_prefix(&self.next_buf);
+            engine::decompose_slice_into(&self.next_buf[digits..], &mut self.word_vchars);
+            if engine::can_resume(&self.word_vchars) {
                 self.literal = false;
-                self.raw_buf.truncate(keys_len);
-                self.word_buf.clear();
-                self.word_buf.extend_from_slice(&self.next_buf);
-                self.digit_prefix = engine::digit_prefix(&self.word_buf);
-                engine::decompose_slice_into(&self.word_buf[self.digit_prefix..], &mut self.word_vchars);
-                return match edit {
-                    Some(ref e) if e.backspaces == 1 && e.text.is_empty() => None,
-                    other => other,
-                };
+                scrub_pop(&mut self.raw_buf);
+                self.digit_prefix = digits;
+                if self.next_buf == self.raw_buf {
+                    scrub_pop(&mut self.word_buf);
+                    scrub_vec(&mut self.next_buf);
+                    return None;
+                }
+                let edit = Edit::diff_chars(&self.word_buf, &self.next_buf);
+                self.accept_next();
+                return edit;
             }
-            self.raw_buf.truncate(keys_len);
-            self.word_buf.truncate(keys_len);
+            scrub_pop(&mut self.raw_buf);
+            scrub_pop(&mut self.word_buf);
+            scrub_vec(&mut self.next_buf);
             return None;
         }
         let was_bypassed = self.forced || self.literal;
-        self.word_buf.pop();
+        scrub_pop(&mut self.word_buf);
         if self.word_buf.is_empty() {
             self.clear_word();
         } else {
             self.edited = true;
             self.literal = false;
+            // After a visible deletion, raw keystrokes no longer describe the word.
+            // Rebase on the surviving text so corrections don't consume MAX_KEYS.
+            if let Some(removed) = self.raw_buf.get_mut(self.word_buf.len()..) {
+                removed.fill('\0');
+            }
+            self.raw_buf.clone_from(&self.word_buf);
             if was_bypassed {
                 self.digit_prefix = engine::digit_prefix(&self.word_buf);
                 engine::decompose_slice_into(&self.word_buf[self.digit_prefix..], &mut self.word_vchars);
             } else if !self.word_vchars.is_empty() {
-                self.word_vchars.pop();
+                scrub_pop(&mut self.word_vchars);
             } else if self.digit_prefix > 0 {
                 self.digit_prefix -= 1;
             }
@@ -492,12 +544,22 @@ impl Composer {
     }
 
     pub fn word_end(&mut self, sep: char) -> Option<Edit> {
+        if self.reopened_unmodified && !self.last_out_buf.is_empty() {
+            if sep == ' ' {
+                // Undoing the deletion of a space should preserve both flip
+                // choices and should not feed the same word to the model twice.
+                self.clear_word();
+                return None;
+            }
+            self.forget_last();
+        }
         let punct = sep == '.' || sep == '#' || sep == '\'';
         let was_glued = self.glued;
         self.glued = punct && (!self.word_buf.is_empty() || self.dropped || self.glued);
         if self.word_buf.is_empty() {
-            self.dropped = false;
             self.forget_last();
+            self.untracked_before_space = sep == ' ' && (self.dropped || was_glued);
+            self.dropped = false;
             if sep == '\n' || sep == '\t' {
                 self.ctx.reset();
             }
@@ -788,9 +850,9 @@ impl Composer {
             self.last_choice =
                 !has_expansion && !self.edited && self.last_keys_buf != self.last_telex_buf;
             self.last_fixable = true;
-            self.last_locked = kept_english;
+            self.last_locked = kept_english || self.forced || self.pinned;
             self.last_sep = sep;
-            self.last_glued = was_glued;
+            self.untracked_before_space = sep == ' ' && was_glued;
             self.last_forced = self.forced;
             self.last_was_allcaps_vi = was_allcaps_vi;
             self.last_strong_vi = cur_strong_vi;
@@ -844,14 +906,14 @@ impl Composer {
                     return None;
                 }
                 let e = Edit::diff_chars(&self.word_buf, &self.telex_buf);
-                self.word_buf.clear();
+                scrub_vec(&mut self.word_buf);
                 self.word_buf.extend_from_slice(&self.telex_buf);
                 self.digit_prefix = engine::digit_prefix(&self.word_buf);
                 engine::decompose_slice_into(&self.word_buf[self.digit_prefix..], &mut self.word_vchars);
                 self.pinned = true;
                 self.forced = false;
                 self.literal = false;
-                self.reopened_unmodified = false;
+                self.modifying_reopened_word();
                 if e.is_some() {
                     self.flips = self.flips.wrapping_add(1);
                 }
@@ -861,12 +923,12 @@ impl Composer {
                     return None;
                 }
                 let e = Edit::diff_chars(&self.word_buf, &self.raw_buf);
-                self.word_buf.clear();
+                scrub_vec(&mut self.word_buf);
                 self.word_buf.extend_from_slice(&self.raw_buf);
                 self.pinned = false;
                 self.forced = true;
                 self.literal = false;
-                self.reopened_unmodified = false;
+                self.modifying_reopened_word();
                 if e.is_some() {
                     self.flips = self.flips.wrapping_add(1);
                 }
@@ -876,14 +938,15 @@ impl Composer {
         if self.last_fixable && self.last_choice && self.last_sep == ' ' {
             let show_keys = self.last_out_buf == self.last_telex_buf;
             let target = if show_keys {
-                self.last_keys_buf.clone()
+                &self.last_keys_buf
             } else {
-                self.last_telex_buf.clone()
+                &self.last_telex_buf
             };
-            let e = Edit::diff_with_space(&self.last_out_buf, &target);
+            let e = Edit::diff_with_space(&self.last_out_buf, target);
             scrub_vec(&mut self.last_out_buf);
-            self.last_out_buf.extend_from_slice(&target);
+            self.last_out_buf.extend_from_slice(target);
             self.last_locked = true;
+            self.last_forced = show_keys;
             if e.is_some() {
                 self.flips = self.flips.wrapping_add(1);
             }
@@ -931,11 +994,12 @@ impl Composer {
 
     pub fn english_backspace(&mut self) {
         if self.word_buf.is_empty() {
+            self.dropped |= self.untracked_before_space;
             self.forget_last();
             return;
         }
-        self.word_buf.pop();
-        self.raw_buf.pop();
+        scrub_pop(&mut self.word_buf);
+        scrub_pop(&mut self.raw_buf);
         if self.word_buf.is_empty() {
             self.clear_word();
         }
@@ -946,6 +1010,7 @@ impl Composer {
         let was_glued = self.glued;
         self.glued = punct && (!self.word_buf.is_empty() || self.dropped || self.glued);
         self.forget_last();
+        self.untracked_before_space = sep == ' ' && (!self.word_buf.is_empty() || self.dropped || was_glued);
         if self.word_buf.is_empty() {
             self.dropped = false;
             return None;

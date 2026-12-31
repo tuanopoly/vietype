@@ -87,6 +87,52 @@ pub struct Field {
     /// line that ends in a password prompt (ax.rs). With `password_check`
     /// on, the edit is dropped and the key goes through as typed.
     pub password: bool,
+    /// The field timed out and the edit must be abandoned.
+    pub unanswered: bool,
+}
+
+/// Clear the small buffers borrowed from the active text field. A regular
+/// fill immediately before deallocation can be optimized away.
+pub(crate) fn wipe<T: Copy + Default>(buf: &mut [T]) {
+    for slot in buf {
+        // SAFETY: each slot is live, aligned and exclusively borrowed.
+        unsafe { std::ptr::write_volatile(slot, T::default()) };
+    }
+}
+
+pub(crate) fn wipe_text(text: String) {
+    wipe(&mut text.into_bytes());
+}
+
+impl Drop for Field {
+    fn drop(&mut self) {
+        if let Some(text) = self.before.take() {
+            wipe_text(text);
+        }
+    }
+}
+
+impl Field {
+    /// No answer is distinct from an empty field or an unsupported probe.
+    pub fn silent() -> Field {
+        Field { unanswered: true, before: None, ..Field::default() }
+    }
+}
+
+/// What stands right before the caret (`FieldProbe::before_caret`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Before {
+    /// A space, the start of a line or only punctuation: a new word starts
+    /// here. Also when the field does not say.
+    #[default]
+    Nothing,
+    /// The probe identified a secure field or terminal password prompt.
+    Password,
+    /// Letters or digits that the next keys run on from but that cannot be
+    /// taken up as a word: "tuoitre.", "user@host", half of a word.
+    Glued,
+    /// A word that ends at the caret.
+    Word(String),
 }
 
 /// Asked once for each edit right before it is posted: every edit with
@@ -98,12 +144,12 @@ pub trait FieldProbe {
     /// still be processing the keys that went before.
     fn field(&mut self, app: i64, want: usize, agrees: &dyn Fn(&str) -> bool) -> Field;
 
-    /// Returns the word immediately before the caret when the caret sits at a
-    /// word end (no selection, letter before the caret, no letter right after
-    /// it). Called once after a click, arrow key, or multi-word backspace so a
-    /// forgotten tone/mark key can edit the word.
-    fn word_before_caret(&mut self, _app: i64) -> Option<String> {
-        None
+    /// Asked once after vietype lost track of the caret (a click, an arrow
+    /// key, another app, Vietnamese just switched on, a backspace past the
+    /// last known word): a forgotten tone or mark key can then edit the word
+    /// there, and a shortcut does not expand inside a longer token.
+    fn before_caret(&mut self, _app: i64) -> Before {
+        Before::Nothing
     }
 }
 
@@ -253,7 +299,10 @@ pub struct Hook {
     pub password_check: bool,
     pub composer: Composer,
 
+    /// The app the last key went to.
     last_app: i64,
+    /// The app last reported in front (`on_app_switch`).
+    front: i64,
     mods: Mods,
     ctrl_down: bool,
     shift_down: bool,
@@ -268,8 +317,8 @@ pub struct Hook {
     screen: Vec<char>,
     /// The field disagreed with `screen`: leave the rest of this word alone.
     blind: bool,
-    /// Caret moved via click, navigation key, or backspacing past an empty
-    /// buffer: on the next letter, ask the probe for a word at the caret.
+    /// The text before the caret is not what vietype typed last (see
+    /// `lost_track`): on the next letter or punctuation, ask the probe.
     caret_moved: bool,
     /// Edits dropped because the field disagreed.
     pub rejected: u32,
@@ -294,6 +343,7 @@ impl Hook {
             password_check: true,
             composer,
             last_app: -1,
+            front: -1,
             mods: Mods::default(),
             ctrl_down: false,
             shift_down: false,
@@ -323,10 +373,28 @@ impl Hook {
         self.caret_moved = false;
     }
 
+    /// Forgets the word, and has the probe asked what the caret stands after
+    /// when the next key comes: a click, an arrow key, another app, or keys
+    /// typed while vietype was off.
+    pub fn lost_track(&mut self) {
+        self.reset();
+        self.caret_moved = true;
+    }
+
+    /// Vietnamese on or off, from the menu or the app's saved state.
+    pub fn set_enabled(&mut self, on: bool) {
+        if self.enabled != on {
+            self.enabled = on;
+            self.lost_track();
+        }
+    }
+
     /// After the tap was disabled and re-enabled: forget everything, like
-    /// HookWatch::forget on Windows.
+    /// HookWatch::forget on Windows. Modifiers too: a release may have been
+    /// missed, and one that still counts as held hides its next press.
     pub fn forget(&mut self) {
         self.reset();
+        self.mods = Mods { caps: self.mods.caps, ..Mods::default() };
         self.ctrl_down = false;
         self.shift_down = false;
         self.combo_armed = false;
@@ -340,15 +408,18 @@ impl Hook {
             self.combo_armed = false;
         }
         self.tap_clean = false;
-        self.reset();
-        self.caret_moved = true;
+        self.lost_track();
     }
 
-    /// Another app came to the front: forget the current word, while keeping
-    /// reopen-word armed so a tone/mark key can edit the word at the caret.
-    pub fn on_app_switch(&mut self) {
-        self.reset();
-        self.caret_moved = true;
+    /// Another app came to the front (apps.rs): forget the word. The first
+    /// keys typed there can arrive before this report; they already started a
+    /// new word, which stays.
+    pub fn on_app_switch(&mut self, app: i64) {
+        let keys_came_first = self.last_app == app && self.front != app;
+        self.front = app;
+        if !keys_came_first {
+            self.lost_track();
+        }
     }
 
     /// An autorepeat key-down (kCGKeyboardEventAutorepeat = 1): the key is
@@ -375,13 +446,18 @@ impl Hook {
         edit_outs_with(ed, self.filler)
     }
 
+    fn forget_character(&mut self) {
+        if let Some(c) = self.screen.last_mut() {
+            *c = '\0';
+            self.screen.pop();
+        }
+    }
+
     /// Records the effect of a key that reaches the app unchanged.
     fn track(&mut self, key: Key) {
         match key {
             Key::Text(c) => self.screen.push(c),
-            Key::Backspace => {
-                self.screen.pop();
-            }
+            Key::Backspace => self.forget_character(),
             // A new line or a focus change (Tab in a browser): start over.
             Key::Return | Key::Tab => {
                 self.screen.fill('\0');
@@ -391,16 +467,16 @@ impl Hook {
         }
         if self.screen.len() > SCREEN_MAX {
             let cut = self.screen.len() - SCREEN_MAX;
-            self.screen.drain(..cut);
+            self.screen.copy_within(cut.., 0);
+            self.screen[SCREEN_MAX..].fill('\0');
+            self.screen.truncate(SCREEN_MAX);
         }
     }
 
     fn track_outs(&mut self, key: Key, outs: &[Out]) {
         for o in outs {
             match *o {
-                Out::Backspace => {
-                    self.screen.pop();
-                }
+                Out::Backspace => self.forget_character(),
                 Out::Char(c) => self.screen.push(c),
                 Out::Replay => self.track(key),
             }
@@ -418,13 +494,17 @@ impl Hook {
             // Read at least the deleted characters: the Safari path selects them.
             let want = if ed.backspaces > 0 { n.max(ed.backspaces) } else { 0 };
             let f = p.field(self.last_app, want, &|s: &str| field_agrees(tail, s));
+            if f.unanswered {
+                self.rejected = self.rejected.wrapping_add(1);
+                return None;
+            }
             if self.password_check && f.password {
                 self.passwords = self.passwords.wrapping_add(1);
                 return None;
             }
             if ed.backspaces > 0 {
                 if let Some(before) = &f.before {
-                    if !field_agrees(tail, before) {
+                    if before.is_empty() || !field_agrees(tail, before) {
                         self.rejected = self.rejected.wrapping_add(1);
                         return None;
                     }
@@ -451,9 +531,12 @@ impl Hook {
             // changed the text, or the field takes a password: pass the key
             // and leave the rest of the word.
             None => {
-                self.reset();
-                self.blind = !replay;
-                self.track(key);
+                if replay {
+                    self.lost_track();
+                } else {
+                    self.reset();
+                    self.blind = true;
+                }
                 Decision::Pass
             }
         }
@@ -461,8 +544,7 @@ impl Hook {
 
     fn word_end(&mut self, sep: char, key: Key, p: &mut dyn FieldProbe) -> Decision {
         if self.blind {
-            self.reset();
-            self.track(key);
+            self.lost_track();
             return Decision::Pass;
         }
         let e = if self.enabled { self.composer.word_end(sep) } else { self.composer.english_word_end(sep) };
@@ -484,6 +566,41 @@ impl Hook {
         !self.enabled && !self.paused && !self.source_paused && self.shortcuts_in_english && self.composer.shortcuts_enabled
     }
 
+    /// Can a key change text right now? If not, the tap asks nothing of
+    /// macOS or of the app in front.
+    pub fn active(&self) -> bool {
+        !self.paused && !self.source_paused && (self.enabled || self.english_shortcuts())
+    }
+
+    /// The first letter or punctuation after vietype lost track of the caret:
+    /// takes up the word it stands after (`reopen`), or else keeps shortcuts
+    /// from expanding in what runs on from there.
+    fn look_before_caret(&mut self, reopen: bool, p: &mut dyn FieldProbe) {
+        let moved = std::mem::take(&mut self.caret_moved);
+        if !moved || self.composer.word_length() > 0 {
+            return;
+        }
+        match p.before_caret(self.last_app) {
+            Before::Password if self.password_check => {
+                self.reset();
+                self.blind = true;
+                self.passwords = self.passwords.wrapping_add(1);
+            }
+            Before::Nothing | Before::Password => {}
+            Before::Word(word) => {
+                if reopen && self.composer.reopen_word(&word) {
+                    self.screen.fill('\0');
+                    self.screen.clear();
+                    self.screen.extend(word.chars());
+                } else {
+                    self.composer.resume_inside_token();
+                }
+                wipe_text(word);
+            }
+            Before::Glued => self.composer.resume_inside_token(),
+        }
+    }
+
     pub fn handle_key_with(&mut self, k: KeyIn, p: &mut dyn FieldProbe) -> Decision {
         if self.ctrl_down || self.shift_down {
             self.combo_dirty = true;
@@ -493,38 +610,36 @@ impl Hook {
         self.last_tap = None;
 
         if self.is_toggle_key(k.keycode, k.alt_only) {
-            self.reset();
-            self.enabled = !self.enabled;
+            self.set_enabled(!self.enabled);
             return Decision::Toggled(self.enabled);
         }
-        if self.paused || self.source_paused || (!self.enabled && !self.english_shortcuts()) {
+        if !self.active() {
             return Decision::Pass;
         }
         if k.app != self.last_app {
-            let keep_moved = self.caret_moved;
-            self.reset();
+            self.lost_track();
             self.last_app = k.app;
-            self.caret_moved = keep_moved;
         }
         if k.secure {
-            self.reset();
+            self.lost_track();
             return Decision::Pass;
         }
         if k.shortcut {
-            self.reset();
-            self.caret_moved = true;
+            self.lost_track();
             return Decision::Pass;
         }
+        if let Key::Text(c) = k.key {
+            if c.is_ascii_alphanumeric() || c.is_ascii_punctuation() {
+                self.look_before_caret(self.enabled && c.is_ascii_alphanumeric(), p);
+            }
+        }
         match k.key {
-            Key::Backspace if self.blind => {
-                self.track(k.key);
-                Decision::Pass
-            }
-            Key::Text(c) if self.blind && c.is_ascii_alphanumeric() => {
-                self.track(k.key);
-                Decision::Pass
-            }
+            // After a password verdict, pass keys through without retaining
+            // them in either the composer or the screen history.
+            Key::Backspace if self.blind => Decision::Pass,
+            Key::Text(c) if self.blind && c.is_ascii_alphanumeric() => Decision::Pass,
             Key::Backspace if !self.enabled => {
+                self.caret_moved = self.composer.word_length() == 0;
                 self.composer.english_backspace();
                 self.track(k.key);
                 Decision::Pass
@@ -541,18 +656,6 @@ impl Hook {
                 self.decide(e, k.key, false, p)
             }
             Key::Text(c) if c.is_ascii_alphanumeric() => {
-                if self.caret_moved && self.composer.word_length() == 0 {
-                    self.caret_moved = false;
-                    if let Some(word) = p.word_before_caret(self.last_app) {
-                        if self.composer.reopen_word(&word) {
-                            self.screen.fill('\0');
-                            self.screen.clear();
-                            self.screen.extend(word.chars());
-                        }
-                    }
-                } else {
-                    self.caret_moved = false;
-                }
                 let e = self.composer.letter(c);
                 self.decide(e, k.key, false, p)
             }
@@ -569,12 +672,10 @@ impl Hook {
                 self.word_end('\t', k.key, p)
             }
             Key::Text(c) if c.is_ascii_punctuation() => {
-                self.caret_moved = false;
                 self.word_end(separator(c), k.key, p)
             }
             _ => {
-                self.reset();
-                self.caret_moved = true;
+                self.lost_track();
                 Decision::Pass
             }
         }
@@ -659,8 +760,7 @@ impl Hook {
         if self.combo_armed && !self.combo_dirty && self.toggle_hotkey == ToggleHotkey::CtrlShift {
             self.combo_armed = false;
             self.combo_dirty = true;
-            self.reset();
-            self.enabled = !self.enabled;
+            self.set_enabled(!self.enabled);
             ev = ModEvent::Toggled(self.enabled);
         }
         if is_flip && self.tap_clean {
@@ -670,15 +770,15 @@ impl Hook {
                     self.last_tap = None;
                     if self.enabled && !self.paused && !self.source_paused {
                         if app != self.last_app {
-                            self.reset();
+                            self.lost_track();
                             self.last_app = app;
                         }
                         if secure {
-                            self.reset();
+                            self.lost_track();
                         } else if let Some(e) = self.composer.flip() {
                             match self.edit_with(&e, None, p) {
                                 Some(outs) => ev = ModEvent::Edit(outs),
-                                None => self.reset(),
+                                None => self.lost_track(),
                             }
                         }
                     }
@@ -956,7 +1056,7 @@ mod tests {
         fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
             self.asked += 1;
             let before = if self.lie { "zzz".to_string() } else { self.text.iter().collect() };
-            Field { before: Some(before), autocomplete: self.autocomplete, replace: false, password: false }
+            Field { before: Some(before), autocomplete: self.autocomplete, ..Field::default() }
         }
     }
 
@@ -1009,7 +1109,7 @@ mod tests {
 
     #[test]
     fn filler_only_for_autocomplete_or_unknown_fields() {
-        let f = |a| Field { before: None, autocomplete: a, replace: false, password: false };
+        let f = |a| Field { before: None, autocomplete: a, ..Field::default() };
         assert!(use_filler(true, &f(None)));
         assert!(use_filler(true, &f(Some(true))));
         assert!(!use_filler(true, &f(Some(false))));
@@ -1035,7 +1135,7 @@ mod tests {
     impl FieldProbe for SafariField<'_> {
         fn field(&mut self, _app: i64, want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
             self.asked.push(want);
-            Field { before: Some(self.text.iter().collect()), autocomplete: Some(true), replace: true, password: false }
+            Field { before: Some(self.text.iter().collect()), autocomplete: Some(true), replace: true, ..Field::default() }
         }
     }
 
@@ -1063,7 +1163,7 @@ mod tests {
     #[test]
     fn safari_replace_path_gets_no_filler() {
         // Even where the field says autocomplete: the selection covers it.
-        let f = |ac| Field { before: None, autocomplete: ac, replace: true, password: false };
+        let f = |ac| Field { before: None, autocomplete: ac, replace: true, ..Field::default() };
         assert!(!use_filler(true, &f(Some(true))));
         assert!(!use_filler(true, &f(None)));
         let (text, fillers, asked) = type_safari("tieengs vieejt ", None);
@@ -1119,7 +1219,7 @@ mod tests {
     impl FieldProbe for PasswordField {
         fn field(&mut self, _app: i64, want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
             self.asked.push(want);
-            Field { password: self.password, ..Field::default() }
+            Field { password: self.password, before: None, ..Field::default() }
         }
     }
 
@@ -1149,6 +1249,38 @@ mod tests {
             }
         }
         (sim.string(), h.passwords, p.asked)
+    }
+
+    #[test]
+    fn password_verdict_stops_both_history_buffers() {
+        struct Secure;
+        impl FieldProbe for Secure {
+            fn before_caret(&mut self, _app: i64) -> Before {
+                Before::Password
+            }
+            fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+                panic!("no edit should reach the field")
+            }
+        }
+
+        let mut h = Hook::new(InputMethod::Telex, None);
+        let key = |c| KeyIn { app: 1, key: Key::Text(c), ..KeyIn::default() };
+        for c in "tieengs ko.abc ".chars() {
+            assert_eq!(h.handle_key_with(key(c), &mut Secure), Decision::Pass);
+            assert_eq!(h.composer.word_length(), 0);
+            assert!(h.screen.is_empty());
+        }
+        // A field that only reports its role at the first attempted edit.
+        let mut late = PasswordField { password: true, asked: Vec::new() };
+        for c in "aa123".chars() {
+            assert_eq!(h.handle_key_with(key(c), &mut late), Decision::Pass);
+        }
+        assert!(!late.asked.is_empty());
+        assert_eq!(h.composer.word_length(), 0);
+        assert!(h.screen.is_empty());
+        h.on_mouse_down();
+        assert_eq!(h.handle_key(key('a')), Decision::Pass);
+        assert!(matches!(h.handle_key(key('a')), Decision::Swallow(_)));
     }
 
     #[test]
@@ -1647,10 +1779,10 @@ mod tests {
         }
         impl FieldProbe for CaretProbe {
             fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
-                Field { before: Some(self.before.clone()), autocomplete: Some(false), replace: false, password: false }
+                Field { before: Some(self.before.clone()), autocomplete: Some(false), ..Field::default() }
             }
-            fn word_before_caret(&mut self, _app: i64) -> Option<String> {
-                self.reopen.clone()
+            fn before_caret(&mut self, _app: i64) -> Before {
+                self.reopen.clone().map_or(Before::Nothing, Before::Word)
             }
         }
 
@@ -1660,7 +1792,7 @@ mod tests {
         let d = h.handle_key_with(KeyIn { key: Key::Text('j'), app: 1, ..KeyIn::default() }, &mut p);
         assert_eq!(d, Decision::Swallow(vec![Out::Backspace, Out::Backspace, Out::Char('ợ'), Out::Char('c')]));
 
-        // Arrowing to a mid-word position returns None from word_before_caret: untouched.
+        // Arrowing to a mid-word position gives no word: untouched.
         let mut p_mid = CaretProbe { before: "ti".into(), reopen: None };
         let _ = h.handle_key_with(KeyIn { key: Key::Other, app: 1, ..KeyIn::default() }, &mut p_mid);
         let d = h.handle_key_with(KeyIn { key: Key::Text('s'), app: 1, ..KeyIn::default() }, &mut p_mid);
@@ -1676,17 +1808,18 @@ mod tests {
         }
         impl FieldProbe for ReopenProbe {
             fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
-                Field { before: Some(self.before.clone()), autocomplete: Some(false), replace: false, password: false }
+                Field { before: Some(self.before.clone()), autocomplete: Some(false), ..Field::default() }
             }
-            fn word_before_caret(&mut self, _app: i64) -> Option<String> {
+            fn before_caret(&mut self, _app: i64) -> Before {
                 self.asked += 1;
-                Some(self.word.clone())
+                Before::Word(self.word.clone())
             }
         }
 
-        // Autorepeat of a letter must NOT reopen the word.
+        // Autorepeat of a letter (its first key-down came before) must NOT reopen the word.
         let mut h = Hook::new(InputMethod::Telex, Some(model()));
         let mut p = ReopenProbe { before: "đươc".into(), word: "đươc".into(), asked: 0 };
+        let _ = h.handle_key(KeyIn { key: Key::Text('c'), app: 1, ..KeyIn::default() });
         h.on_autorepeat(false);
         assert_eq!(h.handle_key_with(KeyIn { key: Key::Text('j'), app: 1, ..KeyIn::default() }, &mut p), Decision::Pass);
         assert_eq!(p.asked, 0);
@@ -1711,10 +1844,222 @@ mod tests {
         // App switch sets caret_moved and keeps it across the new app's first key.
         let mut h = Hook::new(InputMethod::Telex, Some(model()));
         let _ = h.handle_key(KeyIn { key: Key::Text('a'), app: 1, ..KeyIn::default() });
-        h.on_app_switch();
+        h.on_app_switch(2);
         let mut p = ReopenProbe { before: "đươc".into(), word: "đươc".into(), asked: 0 };
         let d = h.handle_key_with(KeyIn { key: Key::Text('j'), app: 2, ..KeyIn::default() }, &mut p);
         assert_eq!(p.asked, 1);
         assert_eq!(d, Decision::Swallow(vec![Out::Backspace, Out::Backspace, Out::Char('ợ'), Out::Char('c')]));
+    }
+
+    /// A field that answers both questions from its own text, with the caret
+    /// at the end (ax.rs reads the real one the same way).
+    struct TextField {
+        text: String,
+        asked: usize,
+    }
+
+    impl FieldProbe for TextField {
+        fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+            Field { before: Some(self.text.clone()), autocomplete: Some(false), ..Field::default() }
+        }
+        fn before_caret(&mut self, _app: i64) -> Before {
+            self.asked += 1;
+            crate::ax::before_of(&self.text, Some(false))
+        }
+    }
+
+    /// Runs `keys` ({bs} {click} {cmd+v} {toggle} {app}) in a field that
+    /// already holds `text`, then says how often it was asked about the caret.
+    fn continue_in(h: &mut Hook, text: &str, keys: &str) -> (String, usize) {
+        let mut sim = Sim { text: text.chars().collect(), ..Sim::default() };
+        let (mut asked, mut app) = (0, 1);
+        for step in parse_script(keys).unwrap() {
+            let (key, shortcut) = match step {
+                Step::Type(key) => (key, false),
+                Step::Cmd(c) => (Key::Text(c), true),
+                Step::Click => {
+                    h.on_mouse_down();
+                    continue;
+                }
+                Step::Toggle => {
+                    ctrl_shift(h, 0);
+                    continue;
+                }
+                Step::SwitchApp => {
+                    app += 1;
+                    h.on_app_switch(app);
+                    continue;
+                }
+                s => panic!("{:?}", s),
+            };
+            let mut p = TextField { text: sim.string(), asked: 0 };
+            let d = h.handle_key_with(KeyIn { key, shortcut, app, ..KeyIn::default() }, &mut p);
+            asked += p.asked;
+            if !shortcut {
+                sim.apply(key, &d);
+            }
+        }
+        (sim.string(), asked)
+    }
+
+    #[test]
+    fn shortcuts_stay_out_of_a_token_the_caret_was_moved_into() {
+        for english in [false, true] {
+            let run = |text: &str, keys: &str| {
+                let mut h = Hook::new(InputMethod::Telex, Some(model()));
+                h.enabled = !english;
+                h.shortcuts_in_english = english;
+                continue_in(&mut h, text, keys).0
+            };
+            // As when the whole token is typed in one go.
+            assert_eq!(run("", "tuoitre.vn "), "tuoitre.vn ");
+            // A click at its end, a paste, another app: still one token.
+            assert_eq!(run("tuoitre", "{click}.vn "), "tuoitre.vn ", "english {}", english);
+            assert_eq!(run("tuoitre.", "{click}vn "), "tuoitre.vn ", "english {}", english);
+            assert_eq!(run("https://example.com/", "{cmd+v}vn "), "https://example.com/vn ", "english {}", english);
+            assert_eq!(run("user@host", "{app}ko "), "user@hostko ", "english {}", english);
+            assert_eq!(run("tuoitre.vn", "{click}{bs}{bs}vn "), "tuoitre.vn ", "english {}", english);
+            // Backspace over a line end: what follows runs on from "anh".
+            assert_eq!(run("", "anh{enter}{bs}vn "), "anhvn ", "english {}", english);
+            // Only the token: the next word expands, and so does a word that
+            // stands on its own.
+            assert_eq!(run("tuoitre", "{click}.vn ko "), "tuoitre.vn không ", "english {}", english);
+            assert_eq!(run("anh ", "{click}ko "), "anh không ", "english {}", english);
+            assert_eq!(run("anh (", "{click}ko "), "anh (không ", "english {}", english);
+            assert_eq!(run("anh\n", "{click}ko "), "anh\nkhông ", "english {}", english);
+        }
+    }
+
+    #[test]
+    fn the_caret_is_asked_about_once_after_each_move() {
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        assert_eq!(continue_in(&mut h, "", "{click}xin chaof, banj. "), ("xin chào, bạn. ".into(), 1));
+        // Space, Return and Tab end a word whatever stands before them.
+        assert_eq!(continue_in(&mut h, "anh", "{click} {enter}{tab}").1, 0);
+        // Punctuation asks, but never takes up a word it would then change.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        assert_eq!(continue_in(&mut h, "hats", "{click}. "), ("hats. ".into(), 1));
+    }
+
+    #[test]
+    fn switching_vietnamese_on_leaves_the_word_at_the_caret_editable() {
+        // Click after "đươc", see that Vietnamese is off, switch it on: the
+        // tone key still lands on the word.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.enabled = false;
+        assert_eq!(continue_in(&mut h, "đươc", "{click}{toggle}j").0, "được");
+        // Also with no click, where vietype typed before it was switched off.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        assert_eq!(continue_in(&mut h, "", "anh ").0, "anh ");
+        h.set_enabled(false);
+        assert_eq!(continue_in(&mut h, "anh đươc", "{toggle}j").0, "anh được");
+        // The same when the app's saved state switches it (app.rs), which
+        // comes after the app switch itself.
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.enabled = false;
+        h.on_app_switch(1);
+        h.set_enabled(true);
+        assert_eq!(continue_in(&mut h, "đươc", "j").0, "được");
+    }
+
+    #[test]
+    fn a_flip_given_up_asks_about_the_caret_at_the_next_letter() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        let a = KeyIn { key: Key::Text('a'), app: 1, ..KeyIn::default() };
+        // Under Secure Input, and where the field no longer holds the word.
+        for secure in [true, false] {
+            let mut h = Hook::new(InputMethod::Telex, Some(model()));
+            assert_eq!(typed(&mut h, "tieengs ").string(), "tiếng ");
+            let mut p = TextField { text: "changed ".into(), asked: 0 };
+            for (i, m) in [shift, Mods::default(), shift, Mods::default()].into_iter().enumerate() {
+                assert_eq!(h.on_flags_with(m, 1000 + 60 * i as u64, 1, secure, &mut p), ModEvent::Nothing);
+            }
+            assert_eq!((h.rejected, p.asked), (u32::from(!secure), 0));
+            assert_eq!(h.handle_key_with(a, &mut p), Decision::Pass);
+            assert_eq!(p.asked, 1, "secure {}", secure);
+        }
+    }
+
+    #[test]
+    fn first_keys_in_an_app_survive_its_late_activation_report() {
+        let key_in = |app, c| KeyIn { key: Key::Text(c), app, ..KeyIn::default() };
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        h.on_app_switch(1);
+        assert_eq!(h.handle_key(key_in(1, 'a')), Decision::Pass);
+        // The first "d" reaches app 2 before the report that it is in front.
+        assert_eq!(h.handle_key(key_in(2, 'd')), Decision::Pass);
+        h.on_app_switch(2);
+        assert!(matches!(h.handle_key(key_in(2, 'd')), Decision::Swallow(_)), "dd must still give đ");
+        // Reported again with no other app in between (a vietype window was
+        // open): that is a switch.
+        assert_eq!(h.handle_key(key_in(2, ' ')), Decision::Pass);
+        assert_eq!(h.handle_key(key_in(2, 'd')), Decision::Pass);
+        h.on_app_switch(2);
+        assert_eq!(h.handle_key(key_in(2, 'd')), Decision::Pass);
+        // Away and back without a key in between: also a switch.
+        assert_eq!(h.handle_key(key_in(2, ' ')), Decision::Pass);
+        assert_eq!(h.handle_key(key_in(2, 'd')), Decision::Pass);
+        h.on_app_switch(1);
+        h.on_app_switch(2);
+        assert_eq!(h.handle_key(key_in(2, 'd')), Decision::Pass);
+    }
+
+    #[test]
+    fn a_modifier_release_missed_in_an_outage_does_not_stick() {
+        let shift = Mods { shift: true, ..Mods::default() };
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        assert_eq!(h.on_flags(shift, 0, 1, false), ModEvent::Nothing);
+        // The tap was off when Shift came up again.
+        h.forget();
+        let mut sim = typed(&mut h, "tieengs ");
+        assert!(flipped(&taps(&mut h, shift, 1000), &mut sim), "the first of two taps was lost");
+        assert_eq!(sim.string(), "tieengs ");
+    }
+
+    #[test]
+    fn a_field_that_does_not_answer_keeps_the_word_as_typed() {
+        struct Silent;
+        impl FieldProbe for Silent {
+            fn field(&mut self, _app: i64, _want: usize, _agrees: &dyn Fn(&str) -> bool) -> Field {
+                Field::silent()
+            }
+        }
+        let mut h = Hook::new(InputMethod::Telex, Some(model()));
+        let mut sim = Sim::default();
+        for c in "tieengs vieejt ".chars() {
+            let d = h.handle_key_with(key(c), &mut Silent);
+            assert_eq!(d, Decision::Pass, "{:?}", c);
+            sim.apply(Key::Text(c), &d);
+        }
+        assert_eq!(sim.string(), "tieengs vieejt ");
+        // Even when the hook has no tail to compare, a silent field must
+        // never authorize a deletion.
+        let mut empty = Hook::new(InputMethod::Telex, None);
+        let edit = Edit { backspaces: 1, text: "â".to_owned() };
+        assert!(empty.edit_with(&edit, None, &mut Silent).is_none());
+        // A stand-alone Telex "w" can insert "ư" without deleting anything.
+        let insert = Edit { backspaces: 0, text: "ư".to_owned() };
+        assert!(empty.edit_with(&insert, None, &mut Silent).is_none());
+        assert_eq!(h.rejected, 2);
+    }
+
+    #[test]
+    fn active_only_while_a_key_can_change_text() {
+        let with = |enabled, english, shortcuts, paused, source| {
+            let mut h = Hook::new(InputMethod::Telex, None);
+            h.enabled = enabled;
+            h.shortcuts_in_english = english;
+            h.composer.shortcuts_enabled = shortcuts;
+            h.paused = paused;
+            h.source_paused = source;
+            h.active()
+        };
+        assert!(with(true, false, true, false, false));
+        assert!(with(true, false, false, false, false));
+        assert!(with(false, true, true, false, false));
+        assert!(!with(false, true, false, false, false), "off, and no shortcuts to expand");
+        assert!(!with(false, false, true, false, false));
+        assert!(!with(true, true, true, true, false));
+        assert!(!with(true, true, true, false, true));
     }
 }

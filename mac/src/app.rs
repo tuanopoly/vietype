@@ -240,13 +240,17 @@ pub fn apply_to_hook(h: &mut Hook, s: &AppState) {
     h.composer.shortcuts_enabled = s.shortcuts_enabled;
     h.set_shortcuts(s.shortcuts.clone());
     h.composer.always_english = (!s.english_words.is_empty()).then(|| s.english_words.clone());
-    h.reset();
+    h.lost_track();
 }
 
 /// Reads the active macOS input source and updates the conflict flag so the
 /// Hook pauses cleanly whenever an Apple Vietnamese input source is active.
 pub fn sync_input_source() {
     let conflict = input_source::current_conflict();
+    // Asked every second: do not copy the whole state for the same answer.
+    if state::with(|s| s.flags.conflict_source == conflict.is_some() && s.conflict_source_name == conflict) {
+        return;
+    }
     state::update(|s| {
         s.flags.conflict_source = conflict.is_some();
         s.conflict_source_name = conflict;
@@ -290,7 +294,7 @@ fn tap_denied() -> bool {
         static UNTIL: Option<Instant> = std::env::var("VIETYPE_DENY_TAP_S")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .map(|n| Instant::now() + std::time::Duration::from_secs(n));
+            .and_then(|n| Instant::now().checked_add(std::time::Duration::from_secs(n)));
     }
     UNTIL.with(|u| u.is_some_and(|t| Instant::now() < t))
 }
@@ -299,10 +303,10 @@ fn try_start_tap() {
     if tap::is_running() {
         return;
     }
-    if tap_denied() {
-        state::update(|s| {
-            s.flags.no_permission = true;
-            s.flags.tap_running = false;
+    if tap_denied() || !ax_trusted_no_prompt() {
+        state::update_flags(|f| {
+            f.no_permission = true;
+            f.tap_running = false;
         });
         return;
     }
@@ -337,28 +341,27 @@ fn tick() {
     if !tap::is_running() {
         return;
     }
-    let trusted = !tap_denied() && crate::ffi::ax_trusted_no_prompt();
-    let was_no_perm = state::with(|s| s.flags.no_permission);
-    if !trusted {
-        if !was_no_perm {
-            eprintln!("vietype: Accessibility permission revoked while running");
-        }
-        state::update(|s| {
-            s.flags.no_permission = true;
-            s.flags.tap_running = false;
+    // A tap without its permission can hold up every key and click on the
+    // Mac: it goes at once, and comes back with the permission.
+    let ok = if tap_denied() || !ax_trusted_no_prompt() {
+        tap::suspend();
+        false
+    } else {
+        !tap::is_suspended() || tap::recreate()
+    };
+    let was_trusted = state::with(|s| !s.flags.no_permission);
+    if was_trusted != ok {
+        eprintln!(
+            "vietype: Accessibility permission {}",
+            if ok { "restored: tap re-created" } else { "revoked while running: tap dropped" }
+        );
+    }
+    if !ok {
+        state::update_flags(|f| {
+            f.no_permission = true;
+            f.tap_running = false;
         });
         return;
-    }
-    if was_no_perm {
-        let ok = tap::recreate();
-        eprintln!("vietype: Accessibility permission restored: {}", if ok { "tap re-created" } else { "re-creation failed" });
-        if !ok {
-            state::update(|s| {
-                s.flags.no_permission = true;
-                s.flags.tap_running = false;
-            });
-            return;
-        }
     }
     let secure = secure_input();
     let stuck = SECURE_SINCE.with(|c| {
@@ -376,11 +379,11 @@ fn tick() {
         }
     });
     let running = tap::is_enabled();
-    state::update(|s| {
-        s.flags.no_permission = false;
-        s.flags.secure_input = secure;
-        s.flags.secure_input_stuck = stuck;
-        s.flags.tap_running = running;
+    state::update_flags(|f| {
+        f.no_permission = false;
+        f.secure_input = secure;
+        f.secure_input_stuck = stuck;
+        f.tap_running = running;
     });
 }
 
@@ -458,20 +461,21 @@ pub fn run(o: Options) -> i32 {
             tap::with_hook(|h| apply_to_hook(h, s));
         } else {
             if ch.has(Changes::ENABLED) {
-                tap::with_hook(|h| {
-                    if h.enabled != s.enabled {
-                        h.enabled = s.enabled;
-                        h.reset();
-                    }
-                });
+                tap::with_hook(|h| h.set_enabled(s.enabled));
             }
             if ch.has(Changes::FLAGS) {
                 tap::with_hook(|h| {
                     if h.source_paused != s.flags.conflict_source {
                         h.source_paused = s.flags.conflict_source;
-                        h.reset();
+                        h.lost_track();
                     }
                 });
+            }
+        }
+        // Just switched on: get the app in front ready for its first edit.
+        if ch.has(HOOK_SETTINGS | Changes::ENABLED | Changes::FLAGS) {
+            if let Some(front) = apps::front() {
+                tap::warm(front.pid);
             }
         }
     });
@@ -533,6 +537,7 @@ pub fn run(o: Options) -> i32 {
 
 /// Saves and quits (menu "Thoát").
 pub fn quit() {
+    update::cancel();
     settings::with_store(|s| s.sync());
     unsafe {
         let app: Id = msg0(class("NSApplication"), sel("sharedApplication"));

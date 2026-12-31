@@ -248,16 +248,35 @@ func clickAt(_ p: CGPoint) {
 }
 func clickOffset(_ n: Int) {
     guard let e = focusedEl() else { fputs("click: no focus\n", stderr); exit(4) }
-    var r = CFRange(location: n, length: 1)
+    guard let frameValue = ax(e, "AXFrame") else { fputs("click: no frame\n", stderr); exit(4) }
+    var frame = CGRect.zero
+    AXValueGetValue(frameValue as! AXValue, .cgRect, &frame)
+    let fixture = ["vs-ta", "vs-txt"].contains(axStr(e, "AXDOMIdentifier") ?? "")
+    let atEnd = fixture && valueOf(e)?.utf16.count == n
+    var r = CFRange(location: n, length: atEnd ? 0 : 1)
     let rv = AXValueCreate(.cfRange, &r)!
     var out: CFTypeRef?
-    guard AXUIElementCopyParameterizedAttributeValue(e, kAXBoundsForRangeParameterizedAttribute as CFString, rv, &out) == .success else {
+    var rect = CGRect.zero
+    if AXUIElementCopyParameterizedAttributeValue(e, kAXBoundsForRangeParameterizedAttribute as CFString, rv, &out) == .success, let out = out {
+        AXValueGetValue(out as! AXValue, .cgRect, &rect)
+    }
+    // Left edge of char n puts the caret before it.
+    var point = CGPoint(x: rect.minX + 1, y: rect.midY)
+    if atEnd {
+        point = CGPoint(x: frame.midX, y: frame.minY + 12)
+    } else if (rect.isEmpty || !frame.contains(point)) && fixture, let font = NSFont(name: "Menlo", size: 16) {
+        // Chrome can return an empty rectangle at the page origin. Only the
+        // two single-line test strings in run.py have this known font and inset.
+        let width = ("a" as NSString).size(withAttributes: [.font: font]).width
+        point = CGPoint(x: frame.minX + 3 + CGFloat(n) * width, y: frame.minY + 12)
+    } else if rect.isEmpty {
         fputs("click: no bounds for range\n", stderr); exit(4)
     }
-    var rect = CGRect.zero
-    AXValueGetValue(out as! AXValue, .cgRect, &rect)
-    // Left edge of char n puts the caret before it.
-    clickAt(CGPoint(x: rect.minX + 1, y: rect.midY))
+    guardFront()
+    guard frame.contains(point), focusedEl() == e else {
+        fputs("ABORT: mouse target outside focused field\n", stderr); exit(9)
+    }
+    clickAt(point)
     clickCaret = focusedEl().flatMap(selRange).map { $0.location } ?? -1
 }
 var clickCaret = -2

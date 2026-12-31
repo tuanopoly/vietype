@@ -464,7 +464,12 @@ static class HookCaptureTest
             Case("gdd ", "gđ ");
             Case("troiwf owiii ddepj quas ", "trời ơiii đẹp quá ");
             Case("em memes ", "em memes ");
-            Case("em ddi is ", "em đi í ");
+            Case("em ddi is ", "em đi is ");
+            // Delete the space after a flip or URL, then continue the same word.
+            Case("em mix !<a ", "em mixa ");
+            Case("as! !<f ", "à ");
+            Case("tuoitre.vn <ko ko ", "tuoitre?vnko không ");
+            Case("tuoitre. <ko ko ", "tuoitre?ko không ");
             stage.Close();
             stage.Dispose();
             stage = null;

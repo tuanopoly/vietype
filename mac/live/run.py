@@ -82,6 +82,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>%s</title>
 <!-- a readonly input, not a span: Safari's AX tree drops the DOM id of a text-only span -->
 <input id="vs-mirror" readonly tabindex="-1" value="PW[]"><br>
 <input id="vs-ml" type="text" maxlength="10" spellcheck="false" autocorrect="off" autocomplete="off">
+<input id="vs-short" type="text" maxlength="3" spellcheck="false" autocorrect="off" autocomplete="off">
 <script>
 const pw = document.getElementById('vs-pw'), m = document.getElementById('vs-mirror');
 pw.addEventListener('input', () => { m.value = 'PW[' + pw.value + ']'; });
@@ -149,16 +150,22 @@ class Dry:
 
 
 def main_cases(target, dry, quick):
-    """The 13 rows of the phase 2 table. exp: str, or a rule resolved after the run."""
+    """The main typing cases. exp: str, or a rule resolved after the run."""
     kind = TARGETS[target]["kind"]
     c = [dict(name=k.strip(), keys=k, exp=dry(k)) for k in MAIN_WORDS]
+    if kind in ("text", "web"):
+        for pace in ("human", "fast"):
+            c.append(dict(name="tone placement " + pace, keys="em zaayj ", exp="em zậy ", pace=pace))
     c.append(dict(name="flip (double Shift)", keys="tieengs{flip}", exp=dry("tieengs{flip}")))
     c.append(dict(name="toggle off + tieengs", keys="{toggle}tieengs {toggle}", exp=dry("{toggle}tieengs {toggle}")))
     pre, ins = dry("tieeng"), dry("s ")
-    if kind == "term":  # a click does not move Terminal's cursor
-        c.append(dict(name="click mid-word", keys="tieeng{click:2}s ", exp=dry("tieeng{click}s ")))
+    if kind == "term":  # Terminal leaves the insertion point at the end.
+        c.append(dict(name="click in Terminal", keys="tieeng{click:2}s ", exp=dry("tieengs ")))
     else:  # caret where the click actually landed (AXSelectedTextRange), then dry("s ")
         c.append(dict(name="click mid-word", keys="tieeng{click:2}s ", rule=("click", pre, ins)))
+        if kind == "web":
+            c.append(dict(name="click at word end", keys="tieeng{click:%d}s " % len(pre),
+                          caret=len(pre), exp=dry("tieengs ")))
     c.append(dict(name="left arrow in word", keys="tieeng{left}s ", exp=pre[:-1] + ins + pre[-1:]))
     c.append(dict(name="cmd+z after word", keys="tieengs {cmd+z}", exp=None))  # recorded, not judged
     c.append(dict(name="caps lock VIEEJT", keys="{capslock}VIEEJT {capslock}", exp=dry("VIEEJT ")))
@@ -310,9 +317,12 @@ class Session:
         title = self.state["title"]
         if not wait_for(lambda: [t for t in window_titles(self.pid) if title in t], 15):
             raise RuntimeError("no %s window titled %r" % (self.app, title))
-        if self.kind == "chrome":
-            drv("manual", self.pid)  # expose Chrome's web content to AX
         self.raise_window()
+        if self.kind == "chrome":
+            # The window title can appear before Chrome publishes the page to AX.
+            drv("manual", self.pid)
+            if not wait_for(lambda: drv("readid", self.pid, "vs-ta", timeout=2).returncode == 0, 8):
+                raise RuntimeError("Chrome did not expose the test field")
         time.sleep(0.5)
 
     def raise_window(self):
@@ -372,12 +382,16 @@ class Session:
         if rule and rule[0] == "click":
             _, pre, ins = rule
             pos = res.get("click_caret", -1)
-            if isinstance(pos, int) and 0 <= pos <= len(pre):
+            if isinstance(pos, int) and 0 < pos < len(pre):
                 exp = pre[:pos] + ins + pre[pos:]
                 if pos != 2:
                     note = "click landed at %d, not 2 (AXBoundsForRange)" % pos
             else:
-                note = "caret after click unknown (%s)" % pos
+                note = "click missed word interior (caret %s)" % pos
+                res["error"] = note
+        if "caret" in case and res.get("click_caret") != case["caret"]:
+            note = "click missed word end (caret %s)" % res.get("click_caret")
+            res["error"] = note
         if rule and rule[0] == "baseline":
             note = "expected = same keys with no tap"
         if readid:
@@ -471,6 +485,12 @@ class Session:
             for k in ["abcdefghitieengs", "abcdefgh tieengs", "abcdefg tieengs"]:
                 ml = dict(name="maxlength " + k, keys=k, exp=self.dry(k)[:10])
                 self.run_case(tg, ml, "maxlength", domid="vs-ml")
+            # Same short field as the Windows real-window suite. A dropped
+            # letter must not cause a later edit to delete the start of a word.
+            for k, expected in [("toois", "tối"), ("vieetj", "viê"), ("nguoiwf", "ngu"),
+                                ("ddi", "đi"), ("tas", "tá")]:
+                ml = dict(name="maxlength 3 " + k, keys=k, exp=expected)
+                self.run_case(tg, ml, "maxlength", domid="vs-short")
         if cfg.get("nofiller"):
             tg = cfg["nofiller"]
             self.start_tap(filler=False)
@@ -677,9 +697,11 @@ class SwitchSession:
             time.sleep(0.3)
             tg = "textedit" if sess is te else "chrome-ta"
             sess.run_case(tg, dict(name=name, keys=keys, exp=exp, en=sess is te), "switch")
-        # The composer forgets a word when the app changes, even with no key
-        # or click in between: "tiee" in Chrome, TextEdit to the front and
-        # back, then "ngs " is a new word ("tiêngs "), not "tiếng ".
+        # The hook discards the old app's history. It can still pick up the
+        # word at the new caret. Give each window a different unfinished word.
+        te.raise_window()
+        te.run_case("textedit", dict(name="TextEdit starts its word", keys="{toggle}dduowc",
+                                     exp=vi("dduowc")), "switch")
         ch.raise_window()
         ch.run_case("chrome-ta", dict(name="word before a switch", keys="tiee", exp=vi("tiee")), "switch")
         te.raise_window()
@@ -687,8 +709,11 @@ class SwitchSession:
         ch.raise_window()
         time.sleep(0.3)
         ch.focused_target = ("chrome-ta", "vs-ta")  # no refocus: it would not reset, but keep it exact
-        ch.run_case("chrome-ta", dict(name="word after a switch is new", keys="ngs ", clear="none",
-                                      exp=vi("tiee") + vi("ngs ")), "switch")
+        ch.run_case("chrome-ta", dict(name="Chrome resumes its word", keys="ngs ", clear="none",
+                                      exp=vi("tieengs ")), "switch")
+        te.raise_window()
+        te.run_case("textedit", dict(name="TextEdit resumes its word", keys="j ", clear="none",
+                                     exp=vi("dduowcj ")), "switch")
 
 
 # ---------------------------------------------------------------- report
@@ -748,9 +773,11 @@ def report(out):
              "completion, selected after the caret (compared without the selected part); noedit = an EN step in TextEdit whose text TextEdit's own autocorrect changed, while vietype posted no edit (tap log); INFO = recorded, not judged (Cmd+Z, controls). cap, t, ac and noedit count as passes.")
     L.append("")
     L.append("Expected text: `--dry-run` with the same keys. Click mid-word: the caret where the click actually "
-             "landed (AXSelectedTextRange) with dry(\"s \") inserted there. Left arrow: dry(\"tieeng\") with "
+             "landed (AXSelectedTextRange) with dry(\"s \") inserted there. A click at the end or in Terminal "
+             "reopens the existing word. Left arrow: dry(\"tieeng\") with "
              "dry(\"s \") before its last letter. Held key: the same keys typed with no tap at the start of the "
-             "session. maxlength: the first 10 characters of the dry run. Web fields have spellcheck and "
+             "session. The 10-character fields use the first 10 characters of the dry run. The 3-character "
+             "fields use the Windows test cases. Web fields have spellcheck and "
              "autocorrect off.")
     # matrix of the main cases
     main = [r for r in recs if r["tag"] == "main"]

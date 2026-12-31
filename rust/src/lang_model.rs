@@ -454,13 +454,13 @@ impl LangModel {
                     return false;
                 }
                 let id1 = *first_id as usize;
-                if pair_off[id1] == pair_off[id1 + 1] {
+                if id1 + 1 >= pair_off.len() || pair_off[id1] == pair_off[id1 + 1] {
                     return false;
                 }
                 if *second_id == -2 {
                     *second_id = self.find_vi_id(second);
                 }
-                if *second_id < 0 {
+                if *second_id < 0 || *second_id as usize + 1 >= pair_off.len() {
                     return false;
                 }
                 contains_pair_v2(pair_off, pair_id2, id1, *second_id as u16)
@@ -879,7 +879,9 @@ fn index_front_coded_en(
     }
     let num_blocks = (count + V2_BLOCK_SIZE - 1) >> V2_BLOCK_SHIFT;
     let mut blocks = vec![0u32; num_blocks];
-    let cap = (count * 2).next_power_of_two().max(16);
+    // Keep at least one slot in four empty. The bundled 94,140 keys then
+    // fit in 131,072 slots, saving 512 KiB over a half-full table.
+    let cap = (count + count.div_ceil(3)).next_power_of_two().max(16);
     let mut ht = vec![HT_EMPTY; cap];
     let mut max_len = 0usize;
     walk_front_coded_pool(en_pool, 0, en_pool.len(), count, |i, blk_off, key| {
@@ -894,12 +896,15 @@ fn index_front_coded_en(
     Ok((blocks, ht, max_len))
 }
 
+// Concatenated UTF-8 words, offsets, and hash slots.
+type ViIndex = (Vec<u8>, Vec<u32>, Vec<u32>);
+
 fn unpack_vi_pool(
     data: &[u8],
     pool_off: usize,
     pool_len: usize,
     count: usize,
-) -> Result<(Vec<u8>, Vec<u32>, Vec<u32>), String> {
+) -> Result<ViIndex, String> {
     if count == 0 {
         walk_front_coded_pool(data, pool_off, pool_len, 0, |_, _, _| {})?;
         return Ok((Vec::new(), vec![0], Vec::new()));
@@ -1103,16 +1108,16 @@ impl HuffTable {
 
         let mut offs = [0usize; 16];
         let mut left = 1i32;
-        for b in 1..=15 {
-            left = (left << 1) - self.count[b];
+        for &count in &self.count[1..] {
+            left = (left << 1) - count;
             if left < 0 {
                 return Err("Oversubscribed Huffman tree.".to_string());
             }
         }
         let mut sum = 0usize;
-        for b in 1..=15 {
-            offs[b] = sum;
-            sum += self.count[b] as usize;
+        for (offset, &count) in offs[1..].iter_mut().zip(&self.count[1..]) {
+            *offset = sum;
+            sum += count as usize;
         }
         for (i, &l) in lengths.iter().enumerate() {
             if l != 0 {
@@ -1551,15 +1556,15 @@ const fn build_crc32_tabs() -> [[u32; 256]; 4] {
 
 fn compute_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        crc ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, rest) = data.as_chunks::<4>();
+    for &chunk in chunks {
+        crc ^= u32::from_le_bytes(chunk);
         crc = CRC32_TABS[3][(crc & 0xFF) as usize]
             ^ CRC32_TABS[2][((crc >> 8) & 0xFF) as usize]
             ^ CRC32_TABS[1][((crc >> 16) & 0xFF) as usize]
             ^ CRC32_TABS[0][(crc >> 24) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rest {
         crc = CRC32_TABS[0][((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc ^ 0xFFFF_FFFF
@@ -1799,4 +1804,27 @@ fn log_add(tab: &[[f64; 4]; LOG_ADD_N], a: f64, b: f64) -> f64 {
     let t = x - xm;
     let [v, c1, c2, c3] = tab[idx];
     m + v + t * (c1 + t * (c2 + t * c3))
+}
+
+#[cfg(all(test, not(feature = "external-lang-data")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_bundled_word_round_trips_through_its_index() {
+        let model = LangModel::from_resource().unwrap();
+        let Storage::V2 {
+            en_pool, en_count, en_blocks, en_ht, vi_keys, vi_key_off, vi_ht, ..
+        } = &model.storage else { unreachable!() };
+        walk_front_coded_pool(en_pool, 0, en_pool.len(), *en_count, |id, _, key| {
+            assert_eq!(find_en_v2(en_pool, en_blocks, en_ht, *en_count, key), id as i32);
+        }).unwrap();
+        for (id, offsets) in vi_key_off.windows(2).enumerate() {
+            let key = &vi_keys[offsets[0] as usize..offsets[1] as usize];
+            assert_eq!(find_vi_flat(vi_keys, vi_key_off, vi_ht, key), id as i32);
+        }
+        let mut stale = i32::MAX;
+        let mut unknown = -2;
+        assert!(!model.is_pair_with_ids(&['a'], &mut stale, &['b'], &mut unknown));
+    }
 }

@@ -461,10 +461,28 @@ fn hook_watch_all_scenarios() {
     assert!(found > 0 && found <= 32, "found={}", found);
 
     // Forget rules
-    assert!(HookWatch::forget(HookWatch::STALLED, false, false));
+    assert!(!HookWatch::forget(HookWatch::STALLED, false, false));
+    assert!(HookWatch::forget(HookWatch::STALLED, false, true));
+    assert!(HookWatch::forget(HookWatch::STALLED, true, false));
     assert!(HookWatch::forget(HookWatch::REFRESH, true, false));
     assert!(HookWatch::forget(HookWatch::UNSEEN, false, true));
     assert!(!HookWatch::forget(HookWatch::REFRESH, false, false));
+}
+
+#[test]
+fn update_uses_only_complete_top_level_release_fields() {
+    let nested = br#"{
+        "author":{"tag_name":"v9.9.9","assets":[{"name":"vietype-v9.9.9.zip"}]},
+        "label":"tag_name", "tag_name": "v1.2.3",
+        "assets":[{"name":"vietype-v1.2.3.zip"}]
+    }"#;
+    assert_eq!(update_check::parse_release(nested, "vietype-v"), update_check::encode(1, 2, 3));
+    assert!(!update_check::has_asset(nested, "vietype-v9.9.9.zip"));
+    assert_eq!(update_check::parse_tag(br#"{"author":{"tag_name":"v1.2.3"}}"#), 0);
+    assert_eq!(update_check::parse_tag(br#"{"tag_name":"v1.2.3","tag_name":"v2.0.0"}"#), 0);
+    let truncated = br#"{"tag_name":"v1.2.3","assets":[{"name":"vietype-v1.2.3.zip"}"#;
+    assert_eq!(update_check::parse_release(truncated, "vietype-v"), update_check::NO_ANSWER);
+    assert!(!update_check::has_asset(truncated, "vietype-v1.2.3.zip"));
 }
 
 #[test]
@@ -1192,6 +1210,35 @@ fn english_mode_shortcuts() {
 }
 
 #[test]
+fn shortcut_import_uses_only_the_vietype_section_and_complete_values() {
+    let too_long = "x".repeat(features::MAX_EXPANSION + 1);
+    let text = format!(r#"REGEDIT4
+[HKEY_CURRENT_USER\Other\Software\vietype\Shortcuts]
+"x"="wrong section"
+[HKEY_CURRENT_USER\Software\vietype\Shortcuts]
+"ko"="không"
+"cut"="{too_long}"
+"bad"="incomplete"junk
+"path"="C:\\Temp"
+"#);
+    let im = shortcut_text::import(text.as_bytes());
+    assert_eq!(im.pairs, vec![("ko".into(), "không".into()), ("path".into(), "C:\\Temp".into())]);
+    assert_eq!(im.skipped, 2);
+    assert_eq!(shortcut_text::lines("a\r\nb\rc\nd\u{2028}e\u{2029}"), ["a","b","c","d","e"]);
+}
+
+#[test]
+fn bomless_utf16_shortcuts_can_start_with_vietnamese_letters() {
+    let text = "đc = được\r\nđt\tđiện thoại";
+    let le: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<_> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let expected = shortcut_text::import(text.as_bytes());
+    assert_eq!(expected.pairs.len(), 2);
+    assert_eq!(shortcut_text::import(&le), expected);
+    assert_eq!(shortcut_text::import(&be), expected);
+}
+
+#[test]
 fn shortcut_files_round_trip() {
     let mut map = ShortcutMap::new();
     map.insert("ko".into(), "không".into());
@@ -1370,6 +1417,89 @@ fn reopen_word_and_backspace_across_space() {
         english_type(&mut new_composer(true), &format!("{}<ko ", long)),
         format!("{}ko ", &long[..69])
     );
+}
+
+#[test]
+fn reopening_respects_the_last_flip_in_both_directions() {
+    // ^ flips the previous word, < removes the space after it.
+    assert_eq!(type_keys(&mut new_composer(true), "em mix ^<a "), "em mixa ");
+    assert_eq!(type_keys(&mut new_composer(true), "as^ ^<f "), "à ");
+    assert_eq!(type_keys(&mut new_composer(true), "as^ ^^<f "), "asf ");
+    let mut vni = new_composer(true);
+    vni.method = InputMethod::Vni;
+    assert_eq!(type_keys(&mut vni, "a1^ ^<2 "), "à ");
+    let mut c = new_composer(true);
+    assert_eq!(type_keys(&mut c, "em mix < < ^"), "em mix ");
+    assert_eq!(c.words_ended, 2);
+    assert!(!c.reopen_word("İ"));
+    assert!(!c.reopen_word("họ\u{0301}c"));
+    assert!(c.reopen_word("ĐƯƠC"));
+}
+
+#[test]
+fn deleting_a_boundary_does_not_expand_a_shortcut_inside_a_token() {
+    for prefix in ["tuoitre.vn", "tuoitre.", "a@vn", "a@", "hello", &"x".repeat(70)] {
+        let keys = format!("{prefix} <ko ko ");
+        let expected = format!("{prefix}ko không ");
+        assert_eq!(type_keys(&mut new_composer(true), &keys), expected);
+        assert_eq!(english_type(&mut new_composer(true), &keys), expected);
+    }
+    assert_eq!(english_type(&mut new_composer(true), "hi  <ko "), "hi không ");
+    let mut c = new_composer(true);
+    c.resume_inside_token();
+    assert_eq!(type_keys(&mut c, "ko ko "), "ko không ");
+    c.resume_inside_token();
+    assert_eq!(english_type(&mut c, "ko ko "), "ko không ");
+}
+
+#[test]
+fn deleted_letters_do_not_exhaust_the_active_word_buffer() {
+    let keys = format!("h{}as ", "a<".repeat(70));
+    assert_eq!(type_keys(&mut new_composer(true), &keys), "há ");
+    let mut vni = new_composer(true);
+    vni.method = InputMethod::Vni;
+    assert_eq!(type_keys(&mut vni, &format!("h{}a1 ", "a<".repeat(70))), "há ");
+}
+
+#[test]
+fn generated_typing_keeps_the_active_word_at_the_cursor() {
+    let model = Arc::new(LangModel::from_resource().unwrap());
+    let mut seed = 0x615e_u64;
+    for method in [InputMethod::Telex, InputMethod::Vni] {
+        for new_style in [false, true] {
+            let mut c = Composer::new();
+            c.method = method;
+            c.new_style = new_style;
+            c.model = Some(model.clone());
+            c.shortcuts = Some(features::default_shortcuts());
+            let mut screen = Vec::new();
+            let alphabet = b"aiueoydghnmtpkwrfxsjz1234567890     .'<^<^<<<";
+            for _ in 0..20_000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let k = alphabet[((seed >> 32) as usize) % alphabet.len()] as char;
+                let sep = matches!(k, ' ' | '.' | '\'');
+                let edit = match k {
+                    '<' => c.backspace(),
+                    '^' => c.flip(),
+                    _ if sep => c.word_end(k),
+                    _ => c.letter(k),
+                };
+                if let Some(e) = edit {
+                    assert!(e.backspaces <= screen.len());
+                    apply(&mut screen, Some(e));
+                } else if k == '<' {
+                    screen.pop();
+                } else if !sep && k != '^' {
+                    screen.push(k);
+                }
+                if sep {
+                    screen.push(k);
+                }
+                let word = c.word();
+                assert!(screen.ends_with(&chars(&word)), "word {word:?} after {k:?}");
+            }
+        }
+    }
 }
 
 #[test]

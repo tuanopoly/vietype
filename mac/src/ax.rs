@@ -14,20 +14,34 @@
 //   line before the caret ends in a password prompt (`terminal_prompt`).
 // Any error or timeout answers "unknown", which keeps the old behaviour (and
 // "not a password": Secure Input still covers every native secure field).
+// The one exception is Safari: an edit it does not answer for in time is given
+// up, because keys posted blindly into a web field can lose letters.
+//
+// Every message waits for the app's main thread, and the tap waits with it.
+// So an edit takes three: which element has the focus, then its role,
+// selection and the rest together (`Group`), then the text. What cannot change
+// while a field keeps the focus (its parents) is asked once, and an app that
+// lets one message time out gets no more of them for that key.
 #![allow(non_upper_case_globals, non_snake_case)]
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use crate::ffi::{kCFAllocatorDefault, kCFBooleanTrue, pid_path, Boolean, CFIndex, CFRelease, CFStringRef, CFTypeRef};
-use crate::hook::{Field, FieldProbe};
+use crate::ffi::{
+    kCFAllocatorDefault, kCFBooleanTrue, pid_path, Boolean, CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef, CFIndex,
+    CFRelease, CFStringRef, CFTypeRef,
+};
+use crate::hook::{wipe, wipe_text, Before, Field, FieldProbe};
 
 type AXUIElementRef = *const c_void;
 type AXError = i32;
 const kAXErrorSuccess: AXError = 0;
+/// The app is busy or gone: the message timed out.
+const kAXErrorCannotComplete: AXError = -25204;
 const kAXErrorAttributeUnsupported: AXError = -25205;
 const kAXErrorParameterizedAttributeUnsupported: AXError = -25213;
 const kAXValueTypeCFRange: u32 = 4;
+const kAXValueTypeAXError: u32 = 5;
 const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 const kCFNumberCFIndexType: CFIndex = 14;
 
@@ -45,6 +59,12 @@ extern "C" {
     fn AXUIElementGetPid(el: AXUIElementRef, pid: *mut i32) -> AXError;
     fn AXUIElementSetMessagingTimeout(el: AXUIElementRef, seconds: f32) -> AXError;
     fn AXUIElementCopyAttributeValue(el: AXUIElementRef, attr: CFStringRef, out: *mut CFTypeRef) -> AXError;
+    fn AXUIElementCopyMultipleAttributeValues(
+        el: AXUIElementRef,
+        attrs: CFArrayRef,
+        options: u32,
+        out: *mut CFArrayRef,
+    ) -> AXError;
     fn AXUIElementCopyParameterizedAttributeValue(
         el: AXUIElementRef,
         attr: CFStringRef,
@@ -52,12 +72,27 @@ extern "C" {
         out: *mut CFTypeRef,
     ) -> AXError;
     fn AXUIElementSetAttributeValue(el: AXUIElementRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetType(value: CFTypeRef) -> u32;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> Boolean;
     fn AXValueCreate(kind: u32, value: *const c_void) -> CFTypeRef;
 }
 
+#[repr(C)]
+struct CFArrayCallBacks {
+    _private: [u8; 0],
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFTypeArrayCallBacks: CFArrayCallBacks;
+    static kCFNull: CFTypeRef;
+    fn CFArrayCreate(
+        alloc: *const c_void,
+        values: *const CFTypeRef,
+        n: CFIndex,
+        callbacks: *const CFArrayCallBacks,
+    ) -> CFArrayRef;
     fn CFStringCreateWithBytes(
         alloc: *const c_void,
         bytes: *const u8,
@@ -191,6 +226,21 @@ pub enum Path {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Applied,
+    Unsupported,
+    TimedOut,
+}
+
+fn selection_result(error: AXError) -> Selection {
+    match error {
+        kAXErrorSuccess => Selection::Applied,
+        kAXErrorCannotComplete => Selection::TimedOut,
+        _ => Selection::Unsupported,
+    }
+}
+
 /// `probe`: the field check is on (not `--no-ax`). `web_edits`: the Safari
 /// path is on (not `--keys-only`). `webkit_app`: the key goes to Safari.
 /// `in_web`: the focused element sits inside an AXWebArea (only looked up
@@ -212,11 +262,11 @@ const WEB_DEPTH: usize = 64;
 /// How long a Safari web field may take to show the user's previous keys
 /// before the edit is given up (measured on fix-safari: waits up to 22 ms).
 const CATCH_UP: Duration = Duration::from_millis(50);
-/// Timeout for `warm_app`'s first messages into an app (the main thread
-/// waits at most this long, once per app).
-const WARM_TIMEOUT_S: f32 = 0.25;
-/// TTL for cached static per-element AX metadata (never caches `secure_role`).
-const META_CACHE_TTL: Duration = Duration::from_millis(1500);
+/// Retry a quick refusal once. A request that used its 30 ms timeout
+/// must not make the keyboard wait through a second timeout.
+const QUICK_FAILURE: Duration = Duration::from_millis(10);
+/// How long a field that has no AXStringForRange is not asked for it again.
+const NO_RANGES_FOR: Duration = Duration::from_millis(1500);
 
 /// Characters of `units` (UTF-16) ending at `end`, at most `max_units` long.
 pub fn utf16_tail(units: &[u16], end: usize, max_units: usize) -> String {
@@ -237,8 +287,9 @@ fn is_mid_word_char(c: char) -> bool {
     c.is_alphanumeric() || is_combining_mark(c)
 }
 
-fn after_char_is_mid_word(s: &str) -> Option<bool> {
-    s.chars().next().map(is_mid_word_char)
+fn after_char_is_mid_word(units: &[u16]) -> Option<bool> {
+    char::decode_utf16(units.iter().copied()).next()
+        .map(|c| is_mid_word_char(c.unwrap_or(char::REPLACEMENT_CHARACTER)))
 }
 
 fn decode_before_units(units: &[u16], has_prefix: bool) -> String {
@@ -261,8 +312,7 @@ fn split_around_caret(units: &[u16], k: usize, has_prefix: bool, at_end: bool) -
         return None;
     }
     let before = decode_before_units(&units[..k], has_prefix);
-    let after_s = String::from_utf16_lossy(&units[k..]);
-    let after = after_char_is_mid_word(&after_s);
+    let after = after_char_is_mid_word(&units[k..]);
     Some((before, after))
 }
 
@@ -286,25 +336,110 @@ pub fn trailing_word(before: &str) -> Option<String> {
     (!word.is_empty()).then(|| word.to_string())
 }
 
-struct Names {
-    focused_app: CFStringRef,
-    focused: CFStringRef,
-    autocomplete: CFStringRef,
-    role: CFStringRef,
-    subrole: CFStringRef,
-    parent: CFStringRef,
-    selected_range: CFStringRef,
-    string_for_range: CFStringRef,
-    num_chars: CFStringRef,
-    value: CFStringRef,
-    manual: CFStringRef,
-    web_area: CFStringRef,
+/// What the next keys run on from, given the text before the caret and
+/// whether the character after it belongs to the same word (None: unknown).
+pub fn before_of(before: &str, mid_word: Option<bool>) -> Before {
+    if mid_word == Some(false) {
+        if let Some(word) = trailing_word(before) {
+            return Before::Word(word);
+        }
+    }
+    let token = before.rsplit(char::is_whitespace).next().unwrap_or("");
+    if token.chars().any(is_mid_word_char) {
+        Before::Glued
+    } else {
+        Before::Nothing
+    }
 }
 
-fn cfstr(s: &str) -> CFStringRef {
-    unsafe {
+struct Names {
+    focused_app: Owned,
+    focused: Owned,
+    parent: Owned,
+    selected_range: Owned,
+    string_for_range: Owned,
+    value: Owned,
+    manual: Owned,
+    web_area: Owned,
+    /// Role and subrole.
+    who: Group<2>,
+    /// Role, subrole, AXSelectedTextRange, AXAutocompleteValue.
+    look: Group<4>,
+    /// The same, and AXDOMIdentifier (see `Look::dom`).
+    look_safari: Group<5>,
+    /// Role, subrole, AXSelectedTextRange, AXNumberOfCharacters.
+    caret: Group<4>,
+    /// Role and parent.
+    up: Group<2>,
+}
+
+fn cfstr(s: &str) -> Owned {
+    Owned(unsafe {
         CFStringCreateWithBytes(kCFAllocatorDefault, s.as_ptr(), s.len() as CFIndex, kCFStringEncodingUTF8, 0)
+    })
+}
+
+/// The app did not answer in time. Asking for more now would only wait again.
+#[derive(Debug)]
+struct NoAnswer;
+
+/// Attributes read in one message to the app instead of one each.
+struct Group<const N: usize> {
+    names: [Owned; N],
+    array: Owned,
+}
+
+impl<const N: usize> Group<N> {
+    fn new(names: [&str; N]) -> Self {
+        let names = names.map(cfstr);
+        let raw = names.each_ref().map(|n| n.0);
+        // The array retains the names.
+        let array = Owned(unsafe {
+            CFArrayCreate(kCFAllocatorDefault, raw.as_ptr(), N as CFIndex, &kCFTypeArrayCallBacks)
+        });
+        Group { names, array }
     }
+
+    /// The values, None for each one the element does not have.
+    fn read(&self, el: AXUIElementRef) -> Result<[Option<Owned>; N], NoAnswer> {
+        let mut out: CFArrayRef = std::ptr::null();
+        let err = unsafe { AXUIElementCopyMultipleAttributeValues(el, self.array.0, 0, &mut out) };
+        let out = Owned(out);
+        if err == kAXErrorCannotComplete {
+            return Err(NoAnswer);
+        }
+        let mut values = [const { None }; N];
+        if err == kAXErrorSuccess && !out.0.is_null() && unsafe { CFArrayGetCount(out.0) } == N as CFIndex {
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = unsafe { item(&out, i as CFIndex) }?;
+            }
+            return Ok(values);
+        }
+        // Whoever does not take a group gets the questions one by one.
+        for (v, name) in values.iter_mut().zip(&self.names) {
+            *v = copy_attr(el, name)?;
+        }
+        Ok(values)
+    }
+}
+
+/// An unsupported attribute may be CFNull or an AX error. Neither is an
+/// element we can traverse as a parent or evidence of a web field.
+unsafe fn item(values: &Owned, i: CFIndex) -> Result<Option<Owned>, NoAnswer> {
+    let v = CFArrayGetValueAtIndex(values.0, i);
+    if v.is_null() || v == kCFNull {
+        return Ok(None);
+    }
+    if CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType(v) == kAXValueTypeAXError {
+        let mut code: AXError = 0;
+        if AXValueGetValue(v, kAXValueTypeAXError, std::ptr::from_mut(&mut code).cast()) == 0
+            || code == kAXErrorCannotComplete
+        {
+            return Err(NoAnswer);
+        }
+        return Ok(None);
+    }
+    Ok(Some(Owned(CFRetain(v))))
 }
 
 /// A +1 Core Foundation reference, released on drop.
@@ -318,16 +453,20 @@ impl Drop for Owned {
     }
 }
 
-fn copy_attr(el: AXUIElementRef, attr: CFStringRef) -> Option<Owned> {
+/// None: the element has no such attribute, or no value for it.
+fn copy_attr(el: AXUIElementRef, attr: &Owned) -> Result<Option<Owned>, NoAnswer> {
     let mut out: CFTypeRef = std::ptr::null();
-    let err = unsafe { AXUIElementCopyAttributeValue(el, attr, &mut out) };
-    (err == kAXErrorSuccess && !out.is_null()).then_some(Owned(out))
+    match unsafe { AXUIElementCopyAttributeValue(el, attr.0, &mut out) } {
+        kAXErrorSuccess => Ok((!out.is_null()).then_some(Owned(out))),
+        kAXErrorCannotComplete => Err(NoAnswer),
+        _ => Ok(None),
+    }
 }
 
 fn string_of(v: &Owned) -> Option<String> {
     let mut u = units_of(v)?;
     let s = String::from_utf16_lossy(&u);
-    u.fill(0);
+    wipe(&mut u);
     Some(s)
 }
 
@@ -360,12 +499,15 @@ fn slice_before_caret(v: &Owned, loc: CFIndex, k: CFIndex) -> Option<String> {
         let drop_lead = start > 0 && buf.first().is_some_and(|u| (0xDC00..0xE000).contains(u));
         let max_u = buf.len().saturating_sub(usize::from(drop_lead));
         let s = utf16_tail(&buf, buf.len(), max_u);
-        buf.fill(0);
+        wipe(&mut buf);
         Some(s)
     }
 }
 
 fn range_of(v: &Owned) -> Option<CFRange> {
+    if unsafe { CFGetTypeID(v.0) != AXValueGetTypeID() } {
+        return None;
+    }
     let mut r = CFRange::default();
     let ok = unsafe { AXValueGetValue(v.0, kAXValueTypeCFRange, &mut r as *mut CFRange as *mut c_void) };
     (ok != 0).then_some(r)
@@ -404,20 +546,33 @@ pub struct WebField {
 impl Drop for WebField {
     fn drop(&mut self) {
         // What the user typed does not stay in memory longer than needed.
-        unsafe { self.before.as_mut_vec().fill(0) };
+        wipe_text(std::mem::take(&mut self.before));
     }
 }
 
-/// Cached static metadata for one focused element (TTL `META_CACHE_TTL`).
-/// SECURITY: never caches `secure_role`, so password visibility toggles are
-/// always detected immediately.
+/// What cannot change while an element keeps the focus, asked once.
+/// SECURITY: role and subrole are not kept, so a field that starts or stops
+/// hiding what is typed ("show password") is noticed at the next edit.
 struct ElMeta {
     el: Owned,
-    cached_at: Instant,
-    terminal_subrole: bool,
-    base_autocomplete: Option<bool>,
+    /// Roles of the parents, as far up as the toolbar check looks.
+    ancestors: Option<Vec<String>>,
     in_web_area: Option<bool>,
-    no_string_for_range: bool,
+    /// When it last said it has no AXStringForRange.
+    no_ranges: Option<Instant>,
+}
+
+/// The focused element, from one message.
+struct Look {
+    role: Option<String>,
+    subrole: Option<String>,
+    /// AXSelectedTextRange.
+    sel: Option<CFRange>,
+    /// AXAutocompleteValue.
+    completes: Option<String>,
+    /// It has an AXDOMIdentifier, if only an empty one: WebKit gives that to
+    /// all web content, and Safari's own fields have none. Asked in Safari.
+    dom: bool,
 }
 
 pub struct Ax {
@@ -441,8 +596,7 @@ pub struct Ax {
     apps: Vec<(i32, AXUIElementRef)>,
     /// pid -> kind (executable path, looked up once per pid).
     kinds: Vec<(i32, Kind)>,
-    /// Cached static metadata for the last focused element (invalidated on
-    /// app switch, mouse down, or TTL expiry).
+    /// The last focused element (dropped on app switch and mouse down).
     meta: Option<ElMeta>,
     /// Pids whose AX connection was opened by `warm_app`.
     warmed: Vec<i32>,
@@ -457,24 +611,6 @@ impl Drop for Ax {
             if !self.sys.is_null() {
                 CFRelease(self.sys as CFTypeRef);
             }
-            for s in [
-                self.names.focused_app,
-                self.names.focused,
-                self.names.autocomplete,
-                self.names.role,
-                self.names.subrole,
-                self.names.parent,
-                self.names.selected_range,
-                self.names.string_for_range,
-                self.names.num_chars,
-                self.names.value,
-                self.names.manual,
-                self.names.web_area,
-            ] {
-                if !s.is_null() {
-                    CFRelease(s as CFTypeRef);
-                }
-            }
             for (_, a) in self.apps.drain(..) {
                 if !a.is_null() {
                     CFRelease(a as CFTypeRef);
@@ -482,13 +618,6 @@ impl Drop for Ax {
             }
         }
     }
-}
-
-/// One read of the focused element.
-struct Snap {
-    autocomplete: Option<bool>,
-    before: Option<String>,
-    password: bool,
 }
 
 impl Ax {
@@ -511,16 +640,23 @@ impl Ax {
             names: Names {
                 focused_app: cfstr("AXFocusedApplication"),
                 focused: cfstr("AXFocusedUIElement"),
-                autocomplete: cfstr("AXAutocompleteValue"),
-                role: cfstr("AXRole"),
-                subrole: cfstr("AXSubrole"),
                 parent: cfstr("AXParent"),
                 selected_range: cfstr("AXSelectedTextRange"),
                 string_for_range: cfstr("AXStringForRange"),
-                num_chars: cfstr("AXNumberOfCharacters"),
                 value: cfstr("AXValue"),
                 manual: cfstr("AXManualAccessibility"),
                 web_area: cfstr("AXWebArea"),
+                who: Group::new(["AXRole", "AXSubrole"]),
+                look: Group::new(["AXRole", "AXSubrole", "AXSelectedTextRange", "AXAutocompleteValue"]),
+                look_safari: Group::new([
+                    "AXRole",
+                    "AXSubrole",
+                    "AXSelectedTextRange",
+                    "AXAutocompleteValue",
+                    "AXDOMIdentifier",
+                ]),
+                caret: Group::new(["AXRole", "AXSubrole", "AXSelectedTextRange", "AXNumberOfCharacters"]),
+                up: Group::new(["AXRole", "AXParent"]),
             },
             sys,
             apps: Vec::new(),
@@ -550,8 +686,8 @@ impl Ax {
             self.app(pid);
         }
         if self.web_edits && self.is_webkit(pid) {
-            if let Some(el) = self.focused_el(pid) {
-                self.in_web_area(&el);
+            if let Ok(Some(el)) = self.focused_el(pid) {
+                let _ = self.look(&el, true).and_then(|l| self.is_web(&el, &l));
             }
         }
         Some(pid)
@@ -594,7 +730,7 @@ impl Ax {
         if !a.is_null() {
             // Chromium builds its web accessibility tree only when asked;
             // other apps ignore the attribute.
-            unsafe { AXUIElementSetAttributeValue(a, self.names.manual, kCFBooleanTrue) };
+            unsafe { AXUIElementSetAttributeValue(a, self.names.manual.0, kCFBooleanTrue) };
             if self.apps.len() >= 16 {
                 let (_, old) = self.apps.remove(0);
                 unsafe { CFRelease(old) };
@@ -604,216 +740,243 @@ impl Ax {
         a
     }
 
-    fn focused_el(&mut self, pid: i32) -> Option<Owned> {
+    /// None: nothing has the focus, or the app does not say.
+    fn focused_el(&mut self, pid: i32) -> Result<Option<Owned>, NoAnswer> {
         let app = self.app(pid);
         if app.is_null() {
-            return None;
+            return Ok(None);
         }
         let mut out: CFTypeRef = std::ptr::null();
-        let err = unsafe { AXUIElementCopyAttributeValue(app, self.names.focused, &mut out) };
+        let err = unsafe { AXUIElementCopyAttributeValue(app, self.names.focused.0, &mut out) };
         if err != kAXErrorSuccess || out.is_null() {
+            self.invalidate_cache();
             if self.verbose {
                 eprintln!("ax: pid {} focused element: error {}", pid, err);
             }
-            return None;
+            return if err == kAXErrorCannotComplete { Err(NoAnswer) } else { Ok(None) };
         }
-        Some(Owned(out))
+        Ok(Some(Owned(out)))
     }
 
-    /// Drops cached per-element AX metadata (called on app switch and click).
+    /// Forgets the last focused element (called on app switch and click).
     pub fn invalidate_cache(&mut self) {
         self.meta = None;
     }
 
-    fn meta_matches(&self, el: &Owned) -> bool {
-        self.meta.as_ref().is_some_and(|m| {
-            m.cached_at.elapsed() < META_CACHE_TTL && unsafe { CFEqual(m.el.0, el.0) } != 0
+    /// What is known about `el`: nothing yet if it is not the last one asked
+    /// about.
+    fn meta(&mut self, el: &Owned) -> &mut ElMeta {
+        if self.meta.as_ref().is_some_and(|m| unsafe { CFEqual(m.el.0, el.0) } == 0) {
+            self.meta = None;
+        }
+        self.meta.get_or_insert_with(|| ElMeta {
+            el: Owned(unsafe { CFRetain(el.0) }),
+            ancestors: None,
+            in_web_area: None,
+            no_ranges: None,
         })
     }
 
-    fn ensure_meta(&mut self, el: &Owned) -> &mut ElMeta {
-        if !self.meta_matches(el) {
-            unsafe { CFRetain(el.0) };
-            self.meta = Some(ElMeta {
-                el: Owned(el.0),
-                cached_at: Instant::now(),
-                terminal_subrole: false,
-                base_autocomplete: None,
-                in_web_area: None,
-                no_string_for_range: false,
-            });
-        }
-        self.meta.as_mut().unwrap()
+    fn look(&self, el: &Owned, safari: bool) -> Result<Look, NoAnswer> {
+        let (values, dom) = if safari {
+            let [role, subrole, sel, completes, dom] = self.names.look_safari.read(el.0)?;
+            ([role, subrole, sel, completes], dom.is_some())
+        } else {
+            (self.names.look.read(el.0)?, false)
+        };
+        let [role, subrole, sel, completes] = values;
+        Ok(Look {
+            role: role.and_then(|v| string_of(&v)),
+            subrole: subrole.and_then(|v| string_of(&v)),
+            sel: sel.and_then(|v| range_of(&v)),
+            completes: completes.and_then(|v| string_of(&v)),
+            dom,
+        })
     }
 
-    /// The element sits in web content (an AXWebArea above it). Cached for
-    /// the last element, so typing in one field walks the parents once.
-    fn in_web_area(&mut self, el: &Owned) -> bool {
-        if self.meta_matches(el) {
-            if let Some(found) = self.meta.as_ref().and_then(|m| m.in_web_area) {
-                return found;
-            }
+    /// The element sits in web content (Safari).
+    fn is_web(&mut self, el: &Owned, look: &Look) -> Result<bool, NoAnswer> {
+        if look.dom {
+            self.meta(el).in_web_area = Some(true);
+            return Ok(true);
         }
-        let n = &self.names;
+        self.in_web_area(el)
+    }
+
+    /// An AXWebArea sits above the element: its parents are walked once. A
+    /// walk cut short by a timeout is no answer and is not kept.
+    fn in_web_area(&mut self, el: &Owned) -> Result<bool, NoAnswer> {
+        if let Some(found) = self.meta(el).in_web_area {
+            return Ok(found);
+        }
         let mut found = false;
-        let mut cur = copy_attr(el.0, n.parent);
+        let mut cur = copy_attr(el.0, &self.names.parent)?;
         for _ in 0..WEB_DEPTH {
             let Some(p) = cur else { break };
-            if let Some(role) = copy_attr(p.0, n.role) {
-                if unsafe { CFEqual(role.0, n.web_area) } != 0 {
-                    found = true;
+            let [role, parent] = self.names.up.read(p.0)?;
+            if role.is_some_and(|r| unsafe { CFEqual(r.0, self.names.web_area.0) } != 0) {
+                found = true;
+                break;
+            }
+            cur = parent;
+        }
+        self.meta(el).in_web_area = Some(found);
+        Ok(found)
+    }
+
+    /// Can the field hold an inline completion (`autocomplete_role`)?
+    fn autocomplete(&mut self, el: &Owned, look: &Look) -> Result<Option<bool>, NoAnswer> {
+        let (role, subrole) = (look.role.as_deref(), look.subrole.as_deref());
+        if matches!(role, Some("AXComboBox" | "AXSearchField")) || subrole == Some("AXSearchField") {
+            return Ok(Some(true));
+        }
+        if self.meta(el).ancestors.is_none() {
+            let mut roles: Vec<String> = Vec::with_capacity(ANCESTORS);
+            let mut cur = copy_attr(el.0, &self.names.parent)?;
+            while let Some(p) = cur {
+                let [r, parent] = self.names.up.read(p.0)?;
+                let Some(r) = r.and_then(|v| string_of(&v)) else { break };
+                // Web content and windows hold no browser toolbar.
+                let stop = matches!(r.as_str(), "AXWebArea" | "AXWindow" | "AXScrollArea") || role != Some("AXTextField");
+                roles.push(r);
+                if stop || roles.len() >= ANCESTORS {
                     break;
                 }
+                cur = parent;
             }
-            cur = copy_attr(p.0, n.parent);
+            self.meta(el).ancestors = Some(roles);
         }
-        self.ensure_meta(el).in_web_area = Some(found);
-        found
+        let ancestors: Vec<&str> = self.meta(el).ancestors.iter().flatten().map(String::as_str).collect();
+        Ok(autocomplete_role(role, subrole, &ancestors, look.completes.as_deref()))
     }
 
-    /// The Safari path's password question: always read fresh so
-    /// `<input type="text">` <-> `<input type="password">` toggles ("Show
-    /// password") are caught immediately.
-    fn web_secure(&self, el: &Owned) -> bool {
-        let n = &self.names;
-        let role = copy_attr(el.0, n.role).and_then(|v| string_of(&v));
-        let subrole = copy_attr(el.0, n.subrole).and_then(|v| string_of(&v));
-        secure_role(role.as_deref(), subrole.as_deref())
-    }
-
-    /// The text before the caret (at most about `want` characters) and the
-    /// selection. None for the text if it cannot be read.
-    fn before_caret(&mut self, el: &Owned, want: usize) -> (Option<String>, CFRange) {
-        let Some(sel) = copy_attr(el.0, self.names.selected_range).and_then(|v| range_of(&v)) else {
-            return (None, CFRange::default());
+    /// A part of the element's text, as UTF-16. None: it does not give parts,
+    /// so the text has to come from AXValue.
+    fn string_for_range(&mut self, el: &Owned, r: CFRange) -> Result<Option<Vec<u16>>, NoAnswer> {
+        if self.meta(el).no_ranges.is_some_and(|t| t.elapsed() < NO_RANGES_FOR) {
+            return Ok(None);
+        }
+        let param = Owned(unsafe { AXValueCreate(kAXValueTypeCFRange, &r as *const CFRange as *const c_void) });
+        if param.0.is_null() {
+            return Ok(None);
+        }
+        let mut out: CFTypeRef = std::ptr::null();
+        let err = unsafe {
+            AXUIElementCopyParameterizedAttributeValue(el.0, self.names.string_for_range.0, param.0, &mut out)
         };
-        if want == 0 {
-            return (Some(String::new()), sel);
+        match err {
+            kAXErrorSuccess if !out.is_null() => Ok(units_of(&Owned(out))),
+            kAXErrorCannotComplete => Err(NoAnswer),
+            kAXErrorAttributeUnsupported | kAXErrorParameterizedAttributeUnsupported => {
+                self.meta(el).no_ranges = Some(Instant::now());
+                Ok(None)
+            }
+            _ => Ok(None),
         }
-        let loc = sel.location.max(0);
+    }
+
+    /// The text before the caret at `loc`, at most about `want` characters.
+    /// None: it cannot be read.
+    fn text_before(&mut self, el: &Owned, loc: CFIndex, want: usize) -> Result<Option<String>, NoAnswer> {
+        let loc = loc.max(0);
         // UTF-16 units: two per character covers anything outside the BMP.
         let k = loc.min(want as CFIndex * 2 + 2);
-        let skip_sfr = self.meta_matches(el) && self.meta.as_ref().is_some_and(|m| m.no_string_for_range);
-        if !skip_sfr {
-            let r = CFRange { location: loc - k, length: k };
-            let mut permanent_err = false;
-            let res = unsafe {
-                let param = AXValueCreate(kAXValueTypeCFRange, &r as *const CFRange as *const c_void);
-                if !param.is_null() {
-                    let param = Owned(param);
-                    let mut out: CFTypeRef = std::ptr::null();
-                    let err = AXUIElementCopyParameterizedAttributeValue(
-                        el.0,
-                        self.names.string_for_range,
-                        param.0,
-                        &mut out,
-                    );
-                    if err == kAXErrorSuccess && !out.is_null() {
-                        let out = Owned(out);
-                        string_of(&out)
-                    } else {
-                        permanent_err = err == kAXErrorAttributeUnsupported
-                            || err == kAXErrorParameterizedAttributeUnsupported;
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some(s) = res {
-                return (Some(s), sel);
-            }
-            if permanent_err {
-                self.ensure_meta(el).no_string_for_range = true;
-            }
+        if let Some(mut units) = self.string_for_range(el, CFRange { location: loc - k, length: k })? {
+            let s = String::from_utf16_lossy(&units);
+            wipe(&mut units);
+            return Ok(Some(s));
         }
-        // No AXStringForRange: read only the k UTF-16 units before loc directly
-        // from AXValue (avoids copying megabytes from large editors/terminals).
-        if let Some(v) = copy_attr(el.0, self.names.value) {
-            if let Some(s) = slice_before_caret(&v, loc, k) {
-                return (Some(s), sel);
-            }
-        }
-        (None, sel)
+        // Only the k units before the caret are copied out of AXValue, which
+        // can be megabytes in an editor or a terminal.
+        Ok(copy_attr(el.0, &self.names.value)?.and_then(|v| slice_before_caret(&v, loc, k)))
     }
 
-    /// Reads the text before the caret (up to `want` chars) and whether the
-    /// character immediately after the caret is mid-word (alphanumeric or
-    /// combining mark). Coalesces before + after into one `AXStringForRange`
-    /// call, or at most one `AXValue` read on fallback.
-    fn read_around_caret(&mut self, el: &Owned, want: usize) -> Option<(String, Option<bool>)> {
-        let sel = copy_attr(el.0, self.names.selected_range).and_then(|v| range_of(&v))?;
-        if sel.length != 0 || sel.location <= 0 {
-            return None;
-        }
-        let loc = sel.location;
+    /// The selection and the text before it, for an app that had not shown
+    /// the last keys yet.
+    fn read_again(&mut self, el: &Owned, want: usize) -> Result<(Option<String>, CFRange), NoAnswer> {
+        let Some(sel) = copy_attr(el.0, &self.names.selected_range)?.and_then(|v| range_of(&v)) else {
+            return Ok((None, CFRange::default()));
+        };
+        Ok((self.text_before(el, sel.location, want)?, sel))
+    }
+
+    /// The text before the caret at `loc` (up to `want` characters) and
+    /// whether the character right after it is mid-word (alphanumeric or a
+    /// combining mark), from one `AXStringForRange` or one `AXValue`.
+    fn text_around(
+        &mut self,
+        el: &Owned,
+        loc: CFIndex,
+        total: Option<CFIndex>,
+        want: usize,
+    ) -> Result<Option<(String, Option<bool>)>, NoAnswer> {
         let k = loc.min(want as CFIndex * 2 + 2);
         let start = loc - k;
-        let skip_sfr = self.meta_matches(el) && self.meta.as_ref().is_some_and(|m| m.no_string_for_range);
-        if !skip_sfr {
-            if let Some(total) = copy_attr(el.0, self.names.num_chars).and_then(|v| cfindex_of(&v)) {
-                let at_end = loc >= total;
-                let after_len = if at_end { 0 } else { (total - loc).min(2) };
-                let r = CFRange { location: start, length: k + after_len };
-                let mut permanent_err = false;
-                let units = unsafe {
-                    let param = AXValueCreate(kAXValueTypeCFRange, &r as *const CFRange as *const c_void);
-                    if !param.is_null() {
-                        let param = Owned(param);
-                        let mut out: CFTypeRef = std::ptr::null();
-                        let err = AXUIElementCopyParameterizedAttributeValue(
-                            el.0,
-                            self.names.string_for_range,
-                            param.0,
-                            &mut out,
-                        );
-                        if err == kAXErrorSuccess && !out.is_null() {
-                            let out = Owned(out);
-                            units_of(&out)
-                        } else {
-                            permanent_err = err == kAXErrorAttributeUnsupported
-                                || err == kAXErrorParameterizedAttributeUnsupported;
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(mut units) = units {
-                    let split = split_around_caret(&units, k as usize, start > 0, at_end);
-                    units.fill(0);
-                    if let Some(pair) = split {
-                        return Some(pair);
-                    }
-                } else if permanent_err {
-                    self.ensure_meta(el).no_string_for_range = true;
+        if let Some(total) = total {
+            let at_end = loc >= total;
+            let after_len = if at_end { 0 } else { (total - loc).min(2) };
+            if let Some(mut units) = self.string_for_range(el, CFRange { location: start, length: k + after_len })? {
+                let split = split_around_caret(&units, k as usize, start > 0, at_end);
+                wipe(&mut units);
+                if split.is_some() {
+                    return Ok(split);
                 }
             }
         }
-        // Fallback: read AXValue at most once for both before and after caret.
-        let v = copy_attr(el.0, self.names.value)?;
+        let Some(v) = copy_attr(el.0, &self.names.value)? else { return Ok(None) };
         unsafe {
             if CFGetTypeID(v.0) != CFStringGetTypeID() {
-                return None;
+                return Ok(None);
             }
             let total = CFStringGetLength(v.0);
-            if loc < 0 || loc > total {
-                return None;
+            if loc > total {
+                return Ok(None);
             }
             let at_end = loc == total;
             let after_len = if at_end { 0 } else { (total - loc).min(2) };
-            let total_len = (k + after_len) as usize;
-            let mut buf = vec![0u16; total_len];
-            if total_len > 0 {
-                CFStringGetCharacters(
-                    v.0,
-                    CFRange { location: start, length: k + after_len },
-                    buf.as_mut_ptr(),
-                );
+            let mut buf = vec![0u16; (k + after_len) as usize];
+            if !buf.is_empty() {
+                CFStringGetCharacters(v.0, CFRange { location: start, length: k + after_len }, buf.as_mut_ptr());
             }
             let split = split_around_caret(&buf, k as usize, start > 0, at_end);
-            buf.fill(0);
-            split
+            wipe(&mut buf);
+            Ok(split)
+        }
+    }
+
+    /// What the caret of `pid`'s focused field stands after.
+    fn caret_context(&mut self, pid: i32) -> Result<Before, NoAnswer> {
+        let kind = self.kind(pid);
+        let Some(el) = self.focused_el(pid)? else { return Ok(Before::Nothing) };
+        let deadline = self.last_out + Duration::from_millis(25);
+        let mut retries = 0u32;
+        loop {
+            let [role, subrole, sel, total] = self.names.caret.read(el.0)?;
+            let [role, subrole] = [role, subrole].map(|v| v.and_then(|v| string_of(&v)));
+            if secure_role(role.as_deref(), subrole.as_deref()) {
+                return Ok(Before::Password);
+            }
+            let loc = match sel.and_then(|v| range_of(&v)) {
+                Some(r) if r.length == 0 && r.location > 0 => r.location,
+                _ => return Ok(Before::Nothing),
+            };
+            let terminal = kind == Kind::Terminal || subrole.as_deref() == Some("AXTerminalTextArea");
+            let want = if terminal { PROMPT_TAIL } else { 24 };
+            let Some((before, mid_word)) = self.text_around(&el, loc, total.and_then(|v| cfindex_of(&v)), want)? else {
+                return Ok(Before::Nothing);
+            };
+            let found = if terminal && terminal_prompt(&before) {
+                Before::Password
+            } else {
+                before_of(&before, mid_word)
+            };
+            wipe_text(before);
+            // No word there: the app may still be moving the caret.
+            if matches!(found, Before::Word(_) | Before::Password) || retries >= 12 || Instant::now() >= deadline {
+                return Ok(found);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            retries += 1;
         }
     }
 
@@ -832,23 +995,15 @@ impl Ax {
             return None;
         }
         let t = Instant::now();
-        let app = self.app(pid);
-        if app.is_null() {
-            return None;
-        }
-        unsafe { AXUIElementSetMessagingTimeout(app, WARM_TIMEOUT_S) };
-        let el = self.focused_el(pid);
-        if let Some(el) = &el {
-            unsafe { AXUIElementSetMessagingTimeout(el.0, WARM_TIMEOUT_S) };
-            let _ = copy_attr(el.0, self.names.role);
+        // focused_el opens the connection before asking for focus. Use
+        // the usual per-message timeout even here: this runs on the tap's
+        // thread. Only Safari needs a look at the field ahead of an edit.
+        if let Ok(Some(el)) = self.focused_el(pid) {
             if webkit {
-                self.in_web_area(el);
+                if let Ok(look) = self.look(&el, true) {
+                    let _ = self.is_web(&el, &look);
+                }
             }
-            unsafe { AXUIElementSetMessagingTimeout(el.0, 0.0) };
-        }
-        // 0: back to the global 30 ms timeout.
-        unsafe { AXUIElementSetMessagingTimeout(app, 0.0) };
-        if el.is_some() {
             if self.warmed.len() >= 32 {
                 self.warmed.remove(0);
             }
@@ -857,16 +1012,18 @@ impl Ax {
         Some(t.elapsed().as_micros())
     }
 
+    fn roles(&self, el: &Owned) -> Result<[Option<String>; 2], NoAnswer> {
+        Ok(self.names.who.read(el.0)?.map(|v| v.and_then(|v| string_of(&v))))
+    }
+
     /// Is the focused element of `pid` a secure text field? None: no answer
     /// (no Accessibility, timeout). For the secure-input watch (apps.rs).
     pub fn focused_is_password(&mut self, pid: i32) -> Option<bool> {
         if pid <= 0 {
             return None;
         }
-        let el = self.focused_el(pid)?;
-        let n = &self.names;
-        let role = copy_attr(el.0, n.role).and_then(|v| string_of(&v));
-        let subrole = copy_attr(el.0, n.subrole).and_then(|v| string_of(&v));
+        let el = self.focused_el(pid).ok()??;
+        let [role, subrole] = self.roles(&el).ok()?;
         role.as_ref()?;
         Some(secure_role(role.as_deref(), subrole.as_deref()))
     }
@@ -878,7 +1035,7 @@ impl Ax {
     pub fn focused_pid(&self) -> Option<i32> {
         if !self.sys.is_null() {
             let mut out: CFTypeRef = std::ptr::null();
-            let err = unsafe { AXUIElementCopyAttributeValue(self.sys, self.names.focused_app, &mut out) };
+            let err = unsafe { AXUIElementCopyAttributeValue(self.sys, self.names.focused_app.0, &mut out) };
             if err == kAXErrorSuccess && !out.is_null() {
                 let app = Owned(out);
                 let mut pid = 0;
@@ -894,123 +1051,105 @@ impl Ax {
 
     /// The full probe of a field (Path::Probe). `terminal`: the app is a
     /// terminal emulator, whose line before the caret is read for a prompt.
-    fn describe(&mut self, el: &Owned, want: usize, terminal: bool) -> Snap {
-        let role = copy_attr(el.0, self.names.role).and_then(|v| string_of(&v));
-        let subrole = copy_attr(el.0, self.names.subrole).and_then(|v| string_of(&v));
-        if secure_role(role.as_deref(), subrole.as_deref()) {
+    fn describe(&mut self, el: &Owned, look: &Look, want: usize, terminal: bool) -> Result<Field, NoAnswer> {
+        let (role, subrole) = (look.role.as_deref(), look.subrole.as_deref());
+        if secure_role(role, subrole) {
             if self.verbose {
                 eprintln!("ax: role={:?} sub={:?}: password field", role, subrole);
             }
-            return Snap { autocomplete: None, before: None, password: true };
+            return Ok(Field { password: true, before: None, ..Field::default() });
         }
-        let terminal_subrole = subrole.as_deref() == Some("AXTerminalTextArea");
-        let terminal = terminal || terminal_subrole;
+        let terminal = terminal || subrole == Some("AXTerminalTextArea");
         if want == 0 && !terminal {
             if self.verbose {
                 eprintln!("ax: role={:?} sub={:?} want=0 fast-path", role, subrole);
             }
-            return Snap { autocomplete: None, before: None, password: false };
+            return Ok(Field::default());
         }
-        let cached_ac = if self.meta_matches(el) {
-            self.meta.as_ref().and_then(|m| m.base_autocomplete)
-        } else {
-            None
+        let mut autocomplete = self.autocomplete(el, look)?;
+        let sel_len = look.sel.map_or(0, |r| r.length);
+        let before = match look.sel {
+            Some(r) => self.text_before(el, r.location, if terminal { want.max(PROMPT_TAIL) } else { want })?,
+            None => None,
         };
-        let mut autocomplete = if let Some(ac) = cached_ac {
-            Some(ac)
-        } else {
-            let quick = matches!(role.as_deref(), Some("AXComboBox" | "AXSearchField"))
-                || subrole.as_deref() == Some("AXSearchField");
-            let ac = if quick {
-                Some(true)
-            } else {
-                let n = &self.names;
-                let mut ancestors: Vec<String> = Vec::with_capacity(ANCESTORS);
-                let mut up = copy_attr(el.0, n.parent);
-                while let Some(p) = up {
-                    let Some(r) = copy_attr(p.0, n.role).and_then(|v| string_of(&v)) else { break };
-                    // Web content and windows hold no browser toolbar.
-                    let stop = matches!(r.as_str(), "AXWebArea" | "AXWindow" | "AXScrollArea")
-                        || role.as_deref() != Some("AXTextField");
-                    ancestors.push(r);
-                    if stop || ancestors.len() >= ANCESTORS {
-                        break;
-                    }
-                    up = copy_attr(p.0, n.parent);
-                }
-                let ac_value = copy_attr(el.0, n.autocomplete).and_then(|v| string_of(&v));
-                let anc: Vec<&str> = ancestors.iter().map(|s| s.as_str()).collect();
-                autocomplete_role(role.as_deref(), subrole.as_deref(), &anc, ac_value.as_deref())
-            };
-            let meta = self.ensure_meta(el);
-            meta.terminal_subrole = terminal_subrole;
-            if let Some(v) = ac {
-                meta.base_autocomplete = Some(v);
-            }
-            ac
-        };
-        let (before, sel) = self.before_caret(el, if terminal { want.max(PROMPT_TAIL) } else { want });
         // A selection after the caret would take the first backspace.
-        if sel.length > 0 {
+        if sel_len > 0 {
             autocomplete = Some(true);
         }
-        let password = terminal && sel.length == 0 && before.as_deref().is_some_and(terminal_prompt);
+        let password = terminal && sel_len == 0 && before.as_deref().is_some_and(terminal_prompt);
         if self.verbose {
             eprintln!(
-                "ax: role={:?} sub={:?} autocomplete={:?} cached={} sel_len={} before_len={}{}",
+                "ax: role={:?} sub={:?} autocomplete={:?} sel_len={} before_len={}{}",
                 role,
                 subrole,
                 autocomplete,
-                cached_ac.is_some(),
-                sel.length,
+                sel_len,
                 before.as_ref().map_or(0, |b| b.chars().count()),
                 if password { " password prompt" } else { "" }
             );
         }
-        Snap { autocomplete, before, password }
+        Ok(Field { autocomplete, before, password, ..Field::default() })
     }
 
-    fn probe(&mut self, el: &Owned, want: usize, agrees: &dyn Fn(&str) -> bool, terminal: bool) -> Field {
-        let mut s = self.describe(el, want, terminal);
+    fn probe(
+        &mut self,
+        el: &Owned,
+        look: &Look,
+        want: usize,
+        agrees: &dyn Fn(&str) -> bool,
+        terminal: bool,
+    ) -> Result<Field, NoAnswer> {
+        let mut s = self.describe(el, look, want, terminal)?;
         if s.password {
             if s.before.is_some() {
                 self.prompts += 1;
             } else {
                 self.secure_fields += 1;
             }
-            return Field { password: true, ..Field::default() };
+            return Ok(Field { password: true, before: None, ..Field::default() });
         }
         // The app may not have drawn the keys that went just before:
         // re-read the text until it agrees or the app had time to settle.
         while matches!(&s.before, Some(b) if !agrees(b)) && Instant::now() < self.last_out + self.settle {
             std::thread::sleep(Duration::from_millis(1));
             self.stats.retries += 1;
-            let (b, _) = self.before_caret(el, want);
-            if b.is_none() {
-                break;
+            let Ok((Some(b), _)) = self.read_again(el, want) else { break };
+            if let Some(old) = s.before.replace(b) {
+                wipe_text(old);
             }
-            s.before = b;
         }
-        Field { before: s.before, autocomplete: s.autocomplete, replace: false, password: false }
+        Ok(s)
     }
 
     /// Path::Replace: the caret and the text before it, read once (with
     /// retries while Safari catches up with the previous keys), kept for the
     /// selection.
-    fn replace(&mut self, el: Owned, want: usize, agrees: &dyn Fn(&str) -> bool) -> Field {
+    fn replace(
+        &mut self,
+        el: Owned,
+        look: &Look,
+        want: usize,
+        agrees: &dyn Fn(&str) -> bool,
+    ) -> Result<Field, NoAnswer> {
         let t0 = Instant::now();
-        let (mut before, mut sel) = self.before_caret(&el, want);
-        let mut tries = 0;
-        while matches!(&before, Some(b) if !agrees(b)) && t0.elapsed() < CATCH_UP {
+        let mut sel = look.sel.unwrap_or_default();
+        let before = match look.sel {
+            Some(r) => self.text_before(&el, r.location, want)?,
+            None => None,
+        };
+        let mut field = Field { before, replace: true, ..Field::default() };
+        self.waited_us = 0;
+        while matches!(&field.before, Some(b) if !agrees(b)) && t0.elapsed() < CATCH_UP {
             std::thread::sleep(Duration::from_millis(1));
-            tries += 1;
-            (before, sel) = self.before_caret(&el, want);
+            self.stats.retries += 1;
+            let (text, range) = self.read_again(&el, want)?;
+            field = Field { before: text, replace: true, ..Field::default() };
+            sel = range;
+            self.waited_us = t0.elapsed().as_micros();
         }
-        self.stats.retries += tries;
-        self.waited_us = if tries > 0 { t0.elapsed().as_micros() } else { 0 };
-        let Some(b) = before else {
+        let Some(b) = &field.before else {
             // Unreadable: the key path, as for any unknown field.
-            return Field::default();
+            return Ok(Field::default());
         };
         if self.verbose {
             eprintln!(
@@ -1021,18 +1160,60 @@ impl Ax {
             );
         }
         self.web = Some(WebField { el, caret: (sel.location, sel.length), before: b.clone() });
-        Field { before: Some(b), autocomplete: None, replace: true, password: false }
+        Ok(field)
+    }
+
+    /// One round of questions about the field `pid` has in focus. None:
+    /// there is none, or it cannot be asked.
+    fn ask(
+        &mut self,
+        pid: i32,
+        kind: Kind,
+        want: usize,
+        agrees: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<(Path, Field)>, NoAnswer> {
+        let safari = self.web_edits && kind == Kind::Safari;
+        let Some(el) = self.focused_el(pid)? else { return Ok(None) };
+        // A timeout while reading the new element cannot rely on the last
+        // field's cached answer about Safari's address bar.
+        if safari {
+            self.meta(&el);
+        }
+        // Without deletions the hook only needs the password verdict.
+        // Terminal prompts also need the selection and the preceding text.
+        if want == 0 && self.enabled && kind != Kind::Terminal {
+            let [role, subrole] = self.roles(&el)?;
+            if subrole.as_deref() != Some("AXTerminalTextArea") {
+                let password = secure_role(role.as_deref(), subrole.as_deref());
+                self.secure_fields += u32::from(password);
+                return Ok(Some((Path::Probe, Field { password, before: None, ..Field::default() })));
+            }
+        }
+        let look = self.look(&el, safari)?;
+        let web = safari && self.is_web(&el, &look)?;
+        let path = choose_path(self.enabled, self.web_edits, safari, || web);
+        let field = match path {
+            Path::Replace if secure_role(look.role.as_deref(), look.subrole.as_deref()) => {
+                self.secure_fields += 1;
+                Field { password: true, before: None, ..Field::default() }
+            }
+            Path::Replace if want == 0 => Field { replace: true, before: None, ..Field::default() },
+            Path::Replace => self.replace(el, &look, want, agrees)?,
+            Path::Probe => self.probe(&el, &look, want, agrees, kind == Kind::Terminal)?,
+            Path::Off => Field::default(),
+        };
+        Ok(Some((path, field)))
     }
 
     /// Selects `range` (UTF-16) in the field the last probe read.
-    pub fn select(&self, w: &WebField, range: (isize, isize)) -> bool {
+    pub fn select(&self, w: &WebField, range: (isize, isize)) -> Selection {
         let r = CFRange { location: range.0, length: range.1 };
         let v = unsafe { AXValueCreate(kAXValueTypeCFRange, &r as *const CFRange as *const c_void) };
         if v.is_null() {
-            return false;
+            return Selection::Unsupported;
         }
         let v = Owned(v);
-        unsafe { AXUIElementSetAttributeValue(w.el.0, self.names.selected_range, v.0) == kAXErrorSuccess }
+        selection_result(unsafe { AXUIElementSetAttributeValue(w.el.0, self.names.selected_range.0, v.0) })
     }
 }
 
@@ -1052,22 +1233,28 @@ impl FieldProbe for Ax {
         let mut known = false;
         if let Some(pid) = pid {
             let kind = self.kind(pid);
-            let webkit = self.web_edits && kind == Kind::Safari;
+            let safari = self.web_edits && kind == Kind::Safari;
             // --no-ax outside Safari: no Accessibility message at all.
-            if self.enabled || webkit {
-                if let Some(el) = self.focused_el(pid) {
-                    known = true;
-                    path = choose_path(self.enabled, self.web_edits, webkit, || self.in_web_area(&el));
-                    field = match path {
-                        Path::Replace if self.web_secure(&el) => {
-                            self.secure_fields += 1;
-                            Field { password: true, ..Field::default() }
-                        }
-                        Path::Replace if want == 0 => Field { replace: true, ..Field::default() },
-                        Path::Replace => self.replace(el, want, agrees),
-                        Path::Probe => self.probe(&el, want, agrees, kind == Kind::Terminal),
-                        Path::Off => Field::default(),
-                    };
+            if self.enabled || safari {
+                let mut asked = self.ask(pid, kind, want, agrees);
+                // Retry once if Safari was busy. Some AX errors are returned
+                // immediately, so an unbounded retry loop can flood the app.
+                if safari && asked.is_err() && t0.elapsed() < QUICK_FAILURE {
+                    std::thread::sleep(Duration::from_millis(1));
+                    self.stats.retries += 1;
+                    asked = self.ask(pid, kind, want, agrees);
+                }
+                match asked {
+                    Ok(Some((p, f))) => {
+                        known = true;
+                        path = p;
+                        field = f;
+                    }
+                    // Its address bar takes keys like any native field.
+                    Err(NoAnswer) if safari && self.meta.as_ref().and_then(|m| m.in_web_area) != Some(false) => {
+                        field = Field::silent();
+                    }
+                    Ok(None) | Err(NoAnswer) => {}
                 }
             } else {
                 known = true;
@@ -1100,51 +1287,63 @@ impl FieldProbe for Ax {
         field
     }
 
-    fn word_before_caret(&mut self, app: i64) -> Option<String> {
+    fn before_caret(&mut self, app: i64) -> Before {
         if !self.enabled {
-            return None;
+            return Before::Nothing;
         }
         let pid = match app {
             1..=0x7FFF_FFFF => Some(app as i32),
             _ => self.focused_pid(),
-        }?;
-        let kind = self.kind(pid);
-        let el = self.focused_el(pid)?;
-        let n = &self.names;
-        let role = copy_attr(el.0, n.role).and_then(|v| string_of(&v));
-        let subrole = copy_attr(el.0, n.subrole).and_then(|v| string_of(&v));
-        if secure_role(role.as_deref(), subrole.as_deref()) {
-            return None;
+        };
+        let found = pid.map_or(Before::Nothing, |pid| self.caret_context(pid).unwrap_or_default());
+        if self.verbose {
+            match &found {
+                Before::Word(w) => eprintln!("ax: reopen word len={}", w.chars().count()),
+                Before::Glued => eprintln!("ax: caret inside a longer token"),
+                Before::Nothing | Before::Password => {}
+            }
         }
-        let terminal = kind == Kind::Terminal || subrole.as_deref() == Some("AXTerminalTextArea");
-        let want = if terminal { PROMPT_TAIL } else { 24 };
-        let deadline = self.last_out + Duration::from_millis(25);
-        let mut retries = 0u32;
-        loop {
-            let (before, after_alnum) = self.read_around_caret(&el, want)?;
-            if terminal && terminal_prompt(&before) {
-                return None;
-            }
-            if after_alnum == Some(false) {
-                if let Some(word) = trailing_word(&before) {
-                    if self.verbose {
-                        eprintln!("ax: reopen word len={}", word.chars().count());
-                    }
-                    return Some(word);
-                }
-            }
-            if retries >= 12 || Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-            retries += 1;
-        }
+        found
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_timeout_is_not_permission_to_send_backspaces() {
+        assert_eq!(selection_result(kAXErrorSuccess), Selection::Applied);
+        assert_eq!(selection_result(kAXErrorCannotComplete), Selection::TimedOut);
+        assert_eq!(selection_result(kAXErrorAttributeUnsupported), Selection::Unsupported);
+    }
+
+    #[test]
+    fn grouped_values_distinguish_absent_attributes_from_timeouts() {
+        let error = |code: AXError| unsafe {
+            Owned(AXValueCreate(kAXValueTypeAXError, std::ptr::from_ref(&code).cast()))
+        };
+        let missing = error(kAXErrorAttributeUnsupported);
+        let timeout = error(kAXErrorCannotComplete);
+        let role = cfstr("AXTextField");
+        let range = CFRange { location: 7, length: 2 };
+        let sel = Owned(unsafe { AXValueCreate(kAXValueTypeCFRange, std::ptr::from_ref(&range).cast()) });
+        let retained = unsafe {
+            let raw = [kCFNull, missing.0, timeout.0, role.0, sel.0];
+            assert!(raw.iter().all(|p| !p.is_null()));
+            let values = Owned(CFArrayCreate(kCFAllocatorDefault, raw.as_ptr(), raw.len() as CFIndex, &kCFTypeArrayCallBacks));
+            assert!(!values.0.is_null());
+            assert!(item(&values, 0).unwrap().is_none());
+            assert!(item(&values, 1).unwrap().is_none());
+            assert!(item(&values, 2).is_err());
+            let r = range_of(&item(&values, 4).unwrap().unwrap()).expect("a range");
+            assert_eq!((r.location, r.length), (7, 2));
+            item(&values, 3).unwrap().unwrap()
+        };
+        drop(role);
+        assert!(range_of(&retained).is_none());
+        assert_eq!(string_of(&retained).as_deref(), Some("AXTextField"));
+    }
 
     #[test]
     fn autocomplete_roles() {
@@ -1295,15 +1494,31 @@ mod tests {
     }
 
     #[test]
+    fn what_the_next_keys_run_on_from() {
+        let at_end = |s: &str| before_of(s, Some(false));
+        assert_eq!(at_end("được vs đươc"), Before::Word("đươc".into()));
+        assert_eq!(at_end("(đươc"), Before::Word("đươc".into()));
+        for free in ["", " ", "anh ", "anh\n", "anh\u{A0}", "(", "anh (", "$ ", "---"] {
+            assert_eq!(at_end(free), Before::Nothing, "{:?}", free);
+        }
+        for glued in ["tuoitre.", "tuoitre.vn", "https://example.com/", "user@host", "user_name", "te\u{0302}n", "anh,"] {
+            assert_eq!(at_end(glued), Before::Glued, "{:?}", glued);
+        }
+        // Inside a word, or no telling: not one to take up, but not free either.
+        assert_eq!(before_of("anh", Some(true)), Before::Glued);
+        assert_eq!(before_of("anh", None), Before::Glued);
+        assert_eq!(before_of("anh ", Some(true)), Before::Nothing);
+    }
+
+    #[test]
     fn after_caret_and_split_handle_empty_and_combining_marks() {
         // Empty after-caret string never claims "not mid-word" (None instead of Some(false)).
-        assert_eq!(after_char_is_mid_word(""), None);
-        assert_eq!(after_char_is_mid_word(" "), Some(false));
-        assert_eq!(after_char_is_mid_word("."), Some(false));
-        assert_eq!(after_char_is_mid_word("a"), Some(true));
-        assert_eq!(after_char_is_mid_word("\u{0301}"), Some(true));
-        assert_eq!(after_char_is_mid_word("\u{1AB0}"), Some(true));
-        assert_eq!(after_char_is_mid_word("\u{1DC0}"), Some(true));
+        assert_eq!(after_char_is_mid_word(&[]), None);
+        for s in [" ", ".", "a", "\u{0301}", "\u{1AB0}", "\u{1DC0}", "\u{10400}"] {
+            let units: Vec<_> = s.encode_utf16().collect();
+            assert_eq!(after_char_is_mid_word(&units), Some(s != " " && s != "."), "{s}");
+        }
+        assert_eq!(after_char_is_mid_word(&[0xd800]), Some(false));
 
         // Coalesced split at end-of-text.
         let end_u: Vec<u16> = "đươc".encode_utf16().collect();

@@ -3,7 +3,7 @@
 vietype is a menu-bar app (no Dock icon) that rewrites keys in other apps
 through a CGEventTap. Rust, zero external crates: raw FFI to system
 frameworks and the Objective-C runtime only. The typing engine is the
-Windows core, `vietype` (`../rust`, v0.7.0): `Composer`,
+Windows core, `vietype` (`../rust`), with `Composer`,
 `LangModel`, `features`.
 
 ```
@@ -97,15 +97,18 @@ state::update -> listeners: settings::save (saved parts), apply_to_hook (engine 
 
 - `try_start_tap` builds a `Hook` from the state (method, options,
   shortcuts, language tables loaded once at start) and calls `tap::start`.
-  `CGEventTapCreate` fails while Accessibility is not granted: the app
+  While Accessibility permission is missing, the app skips tap creation,
   keeps running with its menu-bar item, sets `flags.no_permission` (the
   icon gets a warning triangle, label `vietype VI!`; a menu line calls
   `onboarding::show`) and retries every 2 s, so granting permission works
   without a restart.
 - `VIETYPE_DENY_TAP_S=<n>` makes tap creation fail for the first n seconds:
   a test hook for the no-permission path.
-- A second copy refuses to start (`flock` on `/tmp/vietype-<uid>.lock`),
-  in both app and `--run` modes: two taps would both rewrite every word.
+- Both the app and `--run` take an exclusive lock on
+  `~/Library/Application Support/vietype/vietype.lock`. A second copy
+  exits so two taps cannot rewrite the same word. When `HOME` is missing,
+  the app uses `/tmp/vietype-<uid>.lock`. If it cannot open the file, it
+  starts without a lock.
 
 ## State
 
@@ -369,24 +372,35 @@ the app the user came from). Each bundle id is its own app (an unbundled tool:
 its executable name). Rules are the Windows `AppStateTracker` ones, already in
 `state.rs`: a user toggle (menu, Ctrl+Shift) is saved for `current_app` when
 `PerApp` is on; an app with a saved state gets it back when it comes to the
-front; an app with none keeps the current state. Every switch also resets the
-composer (`tap::app_switched`), so a word is never continued across apps, and
-opens the Accessibility connection to the new app (`Ax::warm_app`, once per
-pid, 0.25 s timeout) so its first edit does not pay the ~40 ms first message.
+front. An app with no saved state keeps the current setting. The first key
+or the activation notification resets the composer, whichever arrives first.
+A late notification leaves the new word intact. If Vietnamese typing or
+English shortcuts are active, `Ax::warm_app` opens the Accessibility
+connection ahead of the first edit. It uses the same 30 ms timeout per
+message as the keyboard hook.
+
+After a click or a cursor move, the hook asks what comes before the caret.
+It can reopen a word for a tone correction or suppress shortcut expansion
+inside a longer token. The field probe groups its requests for the role,
+subrole and selection, then reads the text it needs. A missing attribute
+and an app that timed out require different handling. A Safari request
+that fails within 10 ms gets one retry. If the page never answers, the
+hook leaves the key as typed. If Safari times out while selecting text,
+the hook skips the backspaces and checks the caret again on the next word.
 
 ### Passwords (`PasswordCheck`)
 
 - Native secure fields (NSSecureTextField, and web password inputs in Safari
   and Chrome) turn Secure Event Input on: macOS hides those keys from every
   event tap, whatever the setting.
-- `PasswordCheck` on (default) adds the cases Secure Input does not cover:
-  before **every** edit (with or without backspaces; the double-Shift flip
-  and shortcut expansions too) the probe answers `Field::password`, and the
-  edit is dropped: the key goes through as typed and the rest of the word is
-  left alone. A password field is: AX role or subrole `AXSecureTextField`
-  (any app that draws its own secure field without Secure Input), and the
-  terminal rule below. Keys vietype does not change are never delayed or
-  checked. `PasswordCheck` off: only Secure Input protects passwords.
+- With `PasswordCheck` on by default, the hook checks for an
+  `AXSecureTextField` role or subrole and for terminal prompts. It checks
+  when reading the caret after a move and before every edit, including
+  flips and shortcut expansions. For insertions it asks for the role and
+  subrole alone unless the field can contain a terminal prompt.
+  On detection, it clears both text buffers
+  and passes the remaining keys in the word through without recording them.
+  Turning off `PasswordCheck` leaves macOS Secure Input in effect.
 - **Terminal rule** (Terminal, iTerm2, any `AXTerminalTextArea`), for `sudo`,
   `su`, `ssh`, `git` and other prompts while Secure Keyboard Entry is off:
   the probe reads the line before the caret (up to `ax::PROMPT_TAIL` = 80
@@ -400,9 +414,10 @@ pid, 0.25 s timeout) so its first edit does not pay the ~40 ms first message.
 
 ### Tap health
 
-- Disabled by timeout or user input: re-enabled in the callback, and by the 1 s
-  watch timer.
-- Port no longer valid: re-created (watch).
+- The callback and the one-second timer check permission before enabling
+  a disabled tap. The timer recreates an invalid port. If permission is
+  revoked or creation fails, vietype releases the old port and forgets the
+  word. Once permission returns, the app tries to create a fresh tap.
 - Deaf tap (enabled but no keys): the watch compares
   `CGEventSourceSecondsSinceLastEventType(HIDSystemState, keyDown)` with the
   tap's last key-down; a key the system saw less than 5 s ago that the tap
@@ -413,8 +428,7 @@ pid, 0.25 s timeout) so its first edit does not pay the ~40 ms first message.
   NSWorkspace notifications, and `com.apple.screenIsLocked/Unlocked` through
   `CFNotificationCenter` with immediate delivery, since an accessory app is
   never active): `tap::on_system` forgets the word, and after wake, unlock and
-  a return to the session re-creates the tap (new tap first; on failure the
-  old one stays, re-enabled). Test hook: `VIETYPE_FAKE_WAKE_S=<n>` posts a
+  a return to the session re-creates the tap. `VIETYPE_FAKE_WAKE_S=<n>` posts a
   wake notification inside our own process (the live suite's `wake` pass).
 - Test hook: `VIETYPE_TEST_SHORTCUTS="vt=vietype;..."` adds shortcuts in the
   dry run and the tap (`hook::with_test_shortcuts`; app.rs applies the
@@ -439,7 +453,9 @@ file…", "Hủy", "Lưu"; Cmd+S, Esc, Cmd+W and the edit keys handled by the
 window (an accessory app has no Edit menu). Import reads a text file in the
 same format or what `reg export HKCU\Software\vietype\Shortcuts go-tat.reg`
 writes on Windows (UTF-16 LE or UTF-8, REGEDIT4 or version 5.00); a key
-already in the list takes the file's text. Export writes `.txt` (UTF-8) or
+already in the list takes the file's text. Both clients use
+`vietype::shortcut_text` for file parsing and export. A full list still
+accepts updates and reports how many new entries it skipped. Export writes `.txt` (UTF-8) or
 `.reg` (UTF-16 LE, Windows can import it). Saving is
 `state::update(|s| s.shortcuts = map)`; the settings listener and
 `apply_to_hook` take it from there. The Hook pause before `=` is described
@@ -456,3 +472,7 @@ otherwise; `notarize.sh` and `make-release.sh` need the Developer ID.
 "Integration"), `crash.rs` (`~/Library/Application Support/vietype/crash.txt`,
 told once on the next start) and `notice.rs` (alerts, Finder, URLs) are the
 system pieces.
+
+Turning off update checks or quitting cancels the pending request and stops
+its curl process. Only the current request can update the menu. Both clients
+use `vietype::update_check` to read release tags and match platform assets.

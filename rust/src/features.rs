@@ -101,17 +101,10 @@ impl ShortcutMap {
     }
 
     pub fn sorted_entries(&self) -> Vec<(String, String)> {
-        let mut rows: Vec<(String, String)> = self
-            .inner
-            .values()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        rows.sort_by(|a, b| {
-            let ak: String = a.0.chars().map(to_lower_invariant).collect();
-            let bk: String = b.0.chars().map(to_lower_invariant).collect();
-            ak.cmp(&bk)
-        });
-        rows
+        // The map already owns the folded sort keys.
+        let mut rows: Vec<_> = self.inner.iter().collect();
+        rows.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        rows.into_iter().map(|(_, pair)| pair.clone()).collect()
     }
 }
 
@@ -131,6 +124,19 @@ pub fn default_shortcuts() -> ShortcutMap {
 }
 
 pub const SMALL_BOX_LIMIT: i64 = 29999;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxSize {
+    pub limit: i64,
+    pub len: i64,
+    pub selected: i64,
+}
+
+impl BoxSize {
+    pub fn full(self) -> bool {
+        box_drops_text(self.limit, self.len, 0, self.selected)
+    }
+}
 
 pub fn box_drops_text(limit: i64, length: i64, selection_start: i64, selection_end: i64) -> bool {
     limit > 0 && limit <= SMALL_BOX_LIMIT && length >= limit && selection_start == selection_end
@@ -665,6 +671,6 @@ impl HookWatch {
     }
 
     pub fn forget(why: i32, was_gone: bool, unseen: bool) -> bool {
-        was_gone || unseen || why == Self::STALLED
+        was_gone || unseen || why == Self::UNSEEN
     }
 }

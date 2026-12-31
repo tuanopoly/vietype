@@ -125,7 +125,7 @@ fn char_info(c: char) -> u8 {
     let u = c as usize;
     if u < CHAR_INFO_LO_LEN {
         CHAR_INFO_LO[u]
-    } else if u >= CHAR_INFO_VN_BASE && u < CHAR_INFO_VN_BASE + CHAR_INFO_VN_LEN {
+    } else if (CHAR_INFO_VN_BASE..CHAR_INFO_VN_BASE + CHAR_INFO_VN_LEN).contains(&u) {
         CHAR_INFO_VN[u - CHAR_INFO_VN_BASE]
     } else {
         0
@@ -184,7 +184,7 @@ pub fn scrub_vchars(v: &mut Vec<VChar>) {
 }
 
 pub fn decompose_slice_into(chars: &[char], out: &mut Vec<VChar>) {
-    out.clear();
+    scrub_vchars(out);
     for &c in chars {
         out.push(decompose_char(c));
     }
@@ -363,15 +363,20 @@ pub fn is_vowel_char(c: char) -> bool {
     info != 0 && info <= 144
 }
 
+/// Index in LOWER_STR or UPPER_STR (row * 6 + tone), and whether uppercase.
+#[inline]
+pub fn vowel_index(c: char) -> Option<(usize, bool)> {
+    match char_info(c) {
+        n @ 1..=72 => Some(((n - 1) as usize, false)),
+        n @ 73..=144 => Some(((n - 73) as usize, true)),
+        _ => None,
+    }
+}
+
 // Returns 0..11 vowel row for any Vietnamese vowel (upper or lower), or -1 otherwise.
 #[inline]
 pub fn vowel_row(c: char) -> i32 {
-    let info = char_info(c);
-    if info != 0 && info <= 144 {
-        let idx = if info <= 72 { info - 1 } else { info - 73 };
-        return (idx / 6) as i32;
-    }
-    -1
+    vowel_index(c).map_or(-1, |(idx, _)| (idx / 6) as i32)
 }
 
 #[inline]
@@ -395,7 +400,7 @@ pub fn digit_prefix(word: &[char]) -> usize {
     p
 }
 
-    pub fn process(word: &str, key: char, method: InputMethod, new_style: bool) -> String {
+pub fn process(word: &str, key: char, method: InputMethod, new_style: bool) -> String {
     let chars: Vec<char> = word.chars().collect();
     let p = digit_prefix(&chars);
     let mut w: Vec<VChar> = Vec::with_capacity(chars.len() - p + 2);
@@ -423,6 +428,7 @@ pub struct StepResult {
 
 // Incremental step for Composer::letter using a persistent Vec<VChar> (avoids
 // re-decomposing the word on every keystroke and skips recomposing on plain appends).
+#[allow(clippy::too_many_arguments)]
 pub fn step_in_place(
     w: &mut Vec<VChar>,
     digit_prefix_slice: &[char],
@@ -447,9 +453,7 @@ pub fn step_in_place(
             }
         }
         if has_vowel {
-            let mut vs = 0;
-            let mut ve = 0;
-            can_start = parse(w, &mut vs, &mut ve, false, true);
+            can_start = valid_prefix(w);
             if !can_start {
                 for vc in w.iter() {
                     if vc.m != MOD_NONE || vc.tone != 0 {
@@ -592,11 +596,18 @@ pub fn can_start_vietnamese(word: &[char]) -> bool {
     if slice.is_empty() {
         return true;
     }
-    with_decomposed(slice, |w| {
-        let mut vs = 0;
-        let mut ve = 0;
-        parse(w, &mut vs, &mut ve, false, true)
-    })
+    with_decomposed(slice, valid_prefix)
+}
+
+fn valid_prefix(w: &[VChar]) -> bool {
+    let (mut vs, mut ve) = (0, 0);
+    parse(w, &mut vs, &mut ve, false, true)
+}
+
+/// With no vowels yet the composer still has to wait for one. Otherwise
+/// the same prefix check as step_in_place decides whether to leave literal mode.
+pub(crate) fn can_resume(w: &[VChar]) -> bool {
+    !w.iter().any(|v| is_vowel(v.b)) || valid_prefix(w)
 }
 
 pub fn is_chat_spelling_str(word: &str) -> bool {
@@ -861,15 +872,10 @@ fn is_valid_vietnamese_core(w: &[VChar]) -> bool {
     }
 
     // Palatal finals ch and nh only follow front/unrounded vowel nuclei.
-    if flen == 2
-        && w[ve + 1].b == 'h'
-        && (w[ve].b == 'c' || w[ve].b == 'n')
-        && (vk & VK_PALATAL) == 0
-    {
-        return false;
-    }
-
-    true
+    flen != 2
+        || w[ve + 1].b != 'h'
+        || !matches!(w[ve].b, 'c' | 'n')
+        || (vk & VK_PALATAL) != 0
 }
 
 const VK_OPEN_OR_CLOSED: u8 = 1;
@@ -979,7 +985,7 @@ fn vowel_row_for(b: char, m: u8) -> i32 {
             MOD_CIRC => 4,
             _ => -1,
         },
-        'i' => if m == MOD_NONE { 5 } else { -1 },
+        'i' if m == MOD_NONE => 5,
         'o' => match m {
             MOD_NONE => 6,
             MOD_CIRC => 7,
@@ -991,7 +997,7 @@ fn vowel_row_for(b: char, m: u8) -> i32 {
             MOD_HORN => 10,
             _ => -1,
         },
-        'y' => if m == MOD_NONE { 11 } else { -1 },
+        'y' if m == MOD_NONE => 11,
         _ => -1,
     }
 }
@@ -1045,21 +1051,16 @@ fn apply_tone<B: VCharBuf>(w: &mut B, tone: u8, key: char, ns: bool) -> bool {
     let n = w.len();
     let mut vs = 0;
     let mut ve = 0;
-    let mut cn = n;
-    if !parse(w, &mut vs, &mut ve, true, false) || ve == vs {
-        let mut ce = 0;
-        let mut fe = 0;
-        if !parse_full(w, &mut vs, &mut ve, &mut ce, &mut fe, true, true) || ve == vs {
-            return false;
-        }
-        if (ve - ce) + (n - fe) < DRAWN_OUT_MIN {
-            return false;
-        }
-        if ce < ve {
-            ve = ce;
-            cn = ce;
-        }
+    let mut ce = 0;
+    let mut fe = 0;
+    if !parse_full(w, &mut vs, &mut ve, &mut ce, &mut fe, true, true) || ve == vs {
+        return false;
     }
+    let stretch = (ve - ce) + (n - fe);
+    if stretch != 0 && stretch < DRAWN_OUT_MIN {
+        return false;
+    }
+    let cn = if ce < ve { ce } else { n };
     let mut cur = 0u8;
     for vc in w.iter() {
         if vc.tone != 0 {
@@ -1073,12 +1074,14 @@ fn apply_tone<B: VCharBuf>(w: &mut B, tone: u8, key: char, ns: bool) -> bool {
         clear_tones(w);
         return true;
     }
-    clear_tones(w);
-    if cur == tone {
-        w.push(lit(key));
-        return true;
+    if cur != 0 {
+        clear_tones(w);
+        if cur == tone {
+            w.push(lit(key));
+            return true;
+        }
     }
-    let pos = tone_pos(w, cn, vs, ve, ns);
+    let pos = tone_pos(w, cn, vs, ce, ns);
     w[pos].tone = tone;
     true
 }
@@ -1286,14 +1289,8 @@ fn normalize(w: &mut [VChar], ns: bool) -> bool {
 }
 
 fn tone_pos(w: &[VChar], n: usize, vs: usize, ve: usize, ns: bool) -> usize {
-    let mut last_mod = None;
-    for i in vs..ve {
-        if w[i].m != MOD_NONE {
-            last_mod = Some(i);
-        }
-    }
-    if let Some(i) = last_mod {
-        return i;
+    if let Some(i) = w[vs..ve].iter().rposition(|vc| vc.m != MOD_NONE) {
+        return vs + i;
     }
     let vlen = ve - vs;
     if vlen == 1 {
@@ -1334,52 +1331,35 @@ fn parse_full(
     *ve = 0;
     *ce = 0;
     *fe = n;
-    for vc in w {
-        if !(vc.b >= 'a' && vc.b <= 'z') {
-            return false;
-        }
-    }
+    // Each part accepts only its own letters. In particular is_final and
+    // stretches_cons reject vowels and non-letters after the nucleus.
     let mut i = 0;
     while i < n && !is_vowel(w[i].b) {
         i += 1;
     }
-    if i < n {
-        if i == 1 && w[0].b == 'q' && w[1].b == 'u' {
-            i += 1;
-        } else if i == 1
-            && w[0].b == 'g'
-            && w[1].b == 'i'
-            && i + 1 < n
-            && is_vowel(w[i + 1].b)
-            && w[i + 1].b != 'i'
-            && w[i + 1].b != 'y'
-        {
+    if i == 1 && i < n {
+        let qu = w[0].b == 'q' && w[1].b == 'u';
+        let gi = w[0].b == 'g' && w[1].b == 'i' && n > 2 && matches!(w[2].b, 'a' | 'e' | 'o' | 'u');
+        if qu || gi {
             i += 1;
         }
     }
     *vs = i;
+    if !is_initial(w, i) {
+        return false;
+    }
     while i < n && is_vowel(w[i].b) {
         i += 1;
     }
     *ve = i;
     *ce = i;
-    for vc in &w[*ve..n] {
-        if is_vowel(vc.b) {
-            return false;
-        }
-    }
-    if !is_initial(w, *vs) {
-        return false;
-    }
     if *ve > *vs {
         let mut clen = *ve - *vs;
-        if stretched && *ve == n {
-            while clen > 1 && !is_cluster(w, *vs, clen, chat) && stretches_vowel(w, *vs + clen - 1) {
-                clen -= 1;
+        while !is_cluster(w, *vs, clen, chat) {
+            if !stretched || *ve != n || clen <= 1 || !stretches_vowel(w, *vs + clen - 1) {
+                return false;
             }
-        }
-        if !is_cluster(w, *vs, clen, chat) {
-            return false;
+            clen -= 1;
         }
         *ce = *vs + clen;
         if clen == 2
@@ -1391,19 +1371,21 @@ fn parse_full(
         }
     }
     let mut flen = n - *ve;
-    if stretched && *ve > *vs {
-        while flen > 1 && !is_final(w, *ve, flen, chat) && stretches_cons(w, *ve + flen - 1) {
-            flen -= 1;
+    while !is_final(w, *ve, flen, chat) {
+        if !stretched || *ve == *vs || flen <= 1 || !stretches_cons(w, *ve + flen - 1) {
+            return false;
         }
-        *fe = *ve + flen;
+        flen -= 1;
     }
-    is_final(w, *ve, flen, chat)
+    *fe = *ve + flen;
+    true
 }
 
 fn is_initial(w: &[VChar], len: usize) -> bool {
     match len {
         0 => true,
-        1 => (INIT1_MASK & (1u32 << ((w[0].b as u32) - ('a' as u32)))) != 0,
+        1 => w[0].b.is_ascii_lowercase()
+            && (INIT1_MASK & (1u32 << ((w[0].b as u32) - ('a' as u32)))) != 0,
         2 => matches!(
             (w[0].b, w[1].b),
             ('c', 'h')

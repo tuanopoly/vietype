@@ -23,6 +23,26 @@ pub type LPARAM = isize;
 pub type LRESULT = isize;
 pub type BOOL = i32;
 
+// The VARIANT union includes a pair of pointers. Clear COM-owned strings
+// and dispatch references on every return path, including provider errors.
+#[repr(C, align(8))]
+#[derive(Default)]
+pub(crate) struct Variant {
+    pub kind: u16,
+    pub reserved: [u16; 3],
+    pub data: [usize; 2],
+}
+
+impl Drop for Variant {
+    fn drop(&mut self) {
+        #[link(name = "oleaut32")]
+        extern "system" {
+            fn VariantClear(value: *mut Variant) -> i32;
+        }
+        unsafe { VariantClear(self) };
+    }
+}
+
 pub const WH_KEYBOARD_LL: i32 = 13;
 pub const WH_MOUSE_LL: i32 = 14;
 
@@ -185,6 +205,7 @@ pub const REG_SZ: u32 = 1;
 pub const REG_DWORD: u32 = 4;
 pub const REG_QWORD: u32 = 11;
 pub const ERROR_SUCCESS: i32 = 0;
+pub const ERROR_FILE_NOT_FOUND: i32 = 2;
 pub const ERROR_NO_MORE_ITEMS: i32 = 259;
 
 pub type HOOKPROC = extern "system" fn(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
@@ -892,6 +913,14 @@ pub fn local_today() -> crate::usage::Date {
     }
 }
 
+// REG_SZ values from RegEnumValueW are byte buffers, not aligned u16 slices.
+pub fn registry_string(data: &[u8]) -> String {
+    let units = data.as_chunks::<2>().0.iter().copied()
+        .map(u16::from_le_bytes)
+        .take_while(|&c| c != 0);
+    char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+}
+
 // HKCU-only registry wrapper.
 pub struct HkcuKey(HKEY);
 
@@ -919,8 +948,14 @@ impl HkcuKey {
     }
 
     pub fn create(subkey: &str) -> Result<Self, i32> {
+        Self::create_with_disposition(subkey).map(|(key, _)| key)
+    }
+
+    pub fn create_with_disposition(subkey: &str) -> Result<(Self, bool), i32> {
+        const REG_CREATED_NEW_KEY: u32 = 1;
         let w = to_wide(subkey);
         let mut h: HKEY = std::ptr::null_mut();
+        let mut disposition = 0u32;
         let rc = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -931,10 +966,10 @@ impl HkcuKey {
                 KEY_READ | KEY_WRITE,
                 std::ptr::null(),
                 &mut h,
-                std::ptr::null_mut(),
+                &mut disposition,
             )
         };
-        if rc == ERROR_SUCCESS { Ok(Self(h)) } else { Err(rc) }
+        if rc == ERROR_SUCCESS { Ok((Self(h), disposition == REG_CREATED_NEW_KEY)) } else { Err(rc) }
     }
 
     pub fn delete_tree(subkey: &str) {
@@ -1005,7 +1040,7 @@ impl HkcuKey {
         if rc != ERROR_SUCCESS || kind != REG_SZ || len == 0 {
             return None;
         }
-        let mut buf = vec![0u16; (len as usize + 1) / 2];
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
         let rc = unsafe {
             RegQueryValueExW(
                 self.0,
