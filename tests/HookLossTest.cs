@@ -1,7 +1,7 @@
 // Live test for the hook check (roadmap R1). It makes Windows remove vietype's hooks the way
 // a real stall does, and measures how long it takes until typing gives Vietnamese again.
 // It types in a small window of its own, which takes the keyboard focus for the whole run,
-// and it clicks once inside that window. Run it with tests\live.ps1 hookloss on an idle PC.
+// and it clicks inside that window. Run it with tests\live.ps1 hookloss on an idle PC.
 //
 // How it removes the hooks: it suspends the thread of vietype that owns them
 // (SuspendThread, from outside, with no test code in the app) and sends 14 key events of a
@@ -15,8 +15,9 @@
 //           key comes. The check sees keys that no hook saw at two ticks in a row.
 //   long    the thread stands still for 2.6 s. The check's own timer comes late, so the
 //           hooks go in again before the next key.
-//   mouse   after a reinstall, a click still ends the word (the mouse hook is in too)
+//   mouse   after a reinstall, a click still ends the word and cancels a pending toggle
 //   again   the new hooks can be lost and found a second time
+//   tone    a delayed event or timer preserves the word, a real focus change ends it
 // Each part prints the time from the moment the thread ran again to the first word that came
 // out right, and the time at which the app said that it put the hooks in.
 //
@@ -59,7 +60,9 @@ static class HookLossTest
     [DllImport("kernel32.dll", SetLastError = true)] static extern int SuspendThread(IntPtr thread);
     [DllImport("kernel32.dll", SetLastError = true)] static extern int ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern void NotifyWinEvent(uint evt, IntPtr window, int obj, int child);
 
     const uint WM_APP_HOOKS = 0x8004;       // TrayApp.WM_APP_HOOKS
     const ushort QuietKey = 0xE8;           // a key code that no layout uses
@@ -101,10 +104,18 @@ static class HookLossTest
         return GetForegroundWindow() == stage.Handle && box.Focused;
     }
 
+    sealed class LostFocus : Exception { }
+
+    static void RequireFocus()
+    {
+        if (GetForegroundWindow() != stage.Handle || !box.Focused) throw new LostFocus();
+    }
+
     // Returns the time the call took. With a hook whose thread stands still that is the
     // time Windows waited for it.
     static long Key(ushort vk, bool up)
     {
+        if (!up || vk == QuietKey) RequireFocus();
         var i = new INPUT { type = 1 };
         i.u.ki = new KEYBDINPUT { wVk = vk, dwFlags = up ? 2u : 0u };
         long t = Stopwatch.GetTimestamp();
@@ -136,15 +147,47 @@ static class HookLossTest
     // A click on the right half of the box, where no text is.
     static void Click()
     {
-        Point p = box.PointToScreen(new Point(box.Width - 12, box.Height / 2));
-        int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
-        var m = new INPUT[3];
-        for (int i = 0; i < 3; i++) m[i].type = 0;
-        m[0].u.mi = new MOUSEINPUT { dx = p.X * 65535 / (w - 1), dy = p.Y * 65535 / (h - 1), dwFlags = 0x8001 }; // move, absolute
-        m[1].u.mi = new MOUSEINPUT { dwFlags = 0x0002 };
-        m[2].u.mi = new MOUSEINPUT { dwFlags = 0x0004 };
-        foreach (INPUT one in m) { SendInput(1, new[] { one }, Marshal.SizeOf(typeof(INPUT))); Pump(40); }
+        RequireFocus();
+        Point saved = Cursor.Position;
+        Point p = box.PointToScreen(new Point(box.ClientSize.Width * 3 / 4, box.ClientSize.Height / 2));
+        IntPtr target = WindowFromPoint(p);
+        if (target != box.Handle)
+        {
+            string cause = target == IntPtr.Zero ? "no visible window" :
+                           target == stage.Handle ? "test window frame" : "another window";
+            throw new InvalidOperationException("mouse target was over " + cause + ", stopped before moving the pointer");
+        }
+        // PointToScreen can refer to a secondary display. Absolute mouse
+        // input without MOUSEEVENTF_VIRTUALDESK uses the primary display.
+        Cursor.Position = p;
+        try
+        {
+            // A recovering mouse hook can still be processing the move.
+            var wait = Stopwatch.StartNew();
+            do
+            {
+                Pump(20);
+                RequireFocus();
+            }
+            while (Cursor.Position == saved && saved != p && wait.ElapsedMilliseconds < 500);
+            RequireFocus();
+            Point actual = Cursor.Position;
+            if (actual != p || WindowFromPoint(actual) != box.Handle)
+                throw new InvalidOperationException(actual == saved
+                    ? "pointer did not move to the test field, stopped before clicking"
+                    : "pointer left the test target, stopped before clicking");
+            var click = new INPUT[2];
+            click[0].u.mi.dwFlags = 0x0002;
+            click[1].u.mi.dwFlags = 0x0004;
+            if (SendInput(2, click, Marshal.SizeOf(typeof(INPUT))) != 2)
+                throw new InvalidOperationException("Windows did not accept the test click.");
+        }
+        finally
+        {
+            if (Cursor.Position == p) Cursor.Position = saved;
+        }
         Pump(150);
+        RequireFocus();
     }
 
     // How often the app put its hooks in again, and how often an old hook was gone. -1 when
@@ -216,8 +259,60 @@ static class HookLossTest
         return rightAt;
     }
 
+    // Discarding the word between â and y makes the final j tone the y.
+    static void ToneAfter(string label, Action interrupt, string expected)
+    {
+        RequireFocus();
+        box.Text = "";
+        TypeKeys("em zaa");
+        if (box.Text != "em zâ") { Fail(label + ": test prefix failed"); return; }
+        interrupt();
+        Pump(150);
+        RequireFocus();
+        TypeKeys("yj ");
+        Console.WriteLine("-- {0} gave \"{1}\"", label, box.Text);
+        if (box.Text != expected) Fail(label + ": expected \"" + expected + "\"");
+    }
+
+    static void ToneTests()
+    {
+        const uint Foreground = 3;
+        using (var other = new Form { Text = "vietype second test window", ShowInTaskbar = false })
+        {
+            // Only the event arrives. The window with the caret never changes.
+            ToneAfter("stale foreground event", () => NotifyWinEvent(Foreground, other.Handle, 0, 0), "em zậy ");
+            // A real trip away and back must clear the old word, even with no keys in between.
+            ToneAfter("real focus change", () => {
+                other.Show();
+                other.Activate();
+                Pump(300);
+                if (GetForegroundWindow() != other.Handle) throw new LostFocus();
+                other.Hide();
+                if (!TakeFocus()) throw new LostFocus();
+                // WinForms can select the whole field on reactivation.
+                box.Select(box.TextLength, 0);
+            }, "em zâỵ ");
+        }
+        int before, gone, after;
+        if (!Counts(out before, out gone)) { Fail("missing hook count before idle stall"); return; }
+        ToneAfter("late timer without missed keys", () => {
+            IntPtr thread = OpenThread(2, false, appThread);
+            if (thread == IntPtr.Zero) throw new InvalidOperationException("could not open hook thread");
+            try
+            {
+                if (SuspendThread(thread) == -1) throw new InvalidOperationException("could not pause hook thread");
+                try { Pump(1800); }
+                finally { ResumeThread(thread); }
+            }
+            finally { CloseHandle(thread); }
+            Pump(300);
+        }, "em zậy ");
+        if (!Counts(out after, out gone) || after <= before) Fail("late timer did not reinstall the hooks");
+    }
+
     static int Main(string[] args)
     {
+        SetProcessDPIAware();
         Console.OutputEncoding = Encoding.UTF8;
         if (args.Length < 1) { Console.WriteLine("usage: hook-loss-test.exe <vietype.exe> [--now]"); return 2; }
         if (Process.GetProcessesByName("vietype").Length > 0) { Console.WriteLine("Stop vietype first. tests\\live.ps1 stops it and starts it again afterwards."); return 2; }
@@ -252,8 +347,14 @@ static class HookLossTest
             Pump(1500); // the hooks go in as the last step of the start
             Console.WriteLine("vietype at {0}, process {1}, hook thread {2}", args[0], v.Id, appThread);
 
-            stage = new Form { Text = "vietype hook loss test", Width = 360, Height = 110, TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterScreen };
-            box = new TextBox { Left = 12, Top = 16, Width = 320 };
+            // CenterScreen can use a secondary monitor with a different DPI.
+            // Keep the client area large enough even with a tall title bar.
+            stage = new Form { Text = "vietype hook loss test", ClientSize = new Size(380, 120),
+                TopMost = true, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual };
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            stage.Location = new Point(area.Left + (area.Width - stage.Width) / 2,
+                                       area.Top + (area.Height - stage.Height) / 2);
+            box = new TextBox { Left = 20, Top = 35, Width = 340, AutoSize = false, Height = 48 };
             stage.Controls.Add(box);
             stage.Show();
             Pump(300);
@@ -294,13 +395,34 @@ static class HookLossTest
                 Console.WriteLine("-- mouse: \"tieen\", a click, \"gs \" gave \"{0}\"", got);
                 if (got != "tiêngs ") Fail("mouse: expected \"tiêngs \": the click did not end the word, so the mouse hook is not in");
 
+                // A Ctrl+Shift click is a selection gesture, not a language toggle.
+                Key(0x11, false);
+                try
+                {
+                    Pump(30);
+                    Key(0x10, false);
+                    try { Pump(30); Click(); }
+                    finally { Key(0x10, true); }
+                }
+                finally { Key(0x11, true); }
+                Pump(200);
+                got = Word();
+                Console.WriteLine("-- Ctrl+Shift click: \"{0}\" gave \"{1}\"", Keys, got);
+                if (got != Right) Fail("mouse: a Ctrl+Shift click changed the typing mode");
+
                 LoseAndFind("again", 0, 4000);
                 Counts(out n, out gone);
                 Console.WriteLine("-- at the end: {0} reinstalls, {1} with an old hook gone", n, gone);
                 if (n < 3) Fail("expected at least 3 reinstalls in this run");
+                ToneTests();
                 if (v.HasExited) Fail("vietype ended during the test");
             }
         }
+        catch (LostFocus)
+        {
+            Fail("stopped because the test window lost focus");
+        }
+        catch (InvalidOperationException ex) { Fail(ex.Message); }
         finally
         {
             if (stage != null) stage.Close();

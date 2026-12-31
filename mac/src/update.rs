@@ -36,9 +36,9 @@
 //   are the only UI here.
 #![allow(dead_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,9 +51,8 @@ use crate::{app, menu, settings, state};
 pub const RELEASE_PAGE: &str = "https://github.com/tuanopoly/vietype/releases/latest";
 pub const CURL: &str = "/usr/bin/curl";
 /// Saved result: GitHub answered, but its newest release has no Mac build.
-pub const NO_MAC_BUILD: i32 = 1;
-/// The JSON of a release lists its assets before the release notes; long
-/// notes past this are not read.
+pub const NO_MAC_BUILD: i32 = core::NO_PLATFORM_BUILD;
+/// Only complete responses up to this size are accepted.
 pub const MAX_BODY: usize = 512 * 1024;
 pub const CONNECT_S: u32 = 10;
 pub const CURL_MAX_S: u32 = 20;
@@ -76,7 +75,7 @@ pub fn ticks(unix_s: i64) -> i64 {
     if unix_s <= 0 {
         return 0;
     }
-    (unix_s + 62_135_596_800).saturating_mul(10_000_000)
+    unix_s.saturating_add(62_135_596_800).saturating_mul(10_000_000)
 }
 
 /// The release page for a specific version, e.g. `.../releases/tag/v0.8.1`.
@@ -93,96 +92,11 @@ pub fn asset_name(code: i32) -> Option<String> {
     core::text(code).map(|v| format!("vietype-mac-v{}.zip", v))
 }
 
-/// True if the release JSON lists an asset named exactly `name` in its
-/// top-level `"assets"` array. A small scanner, like the core's
-/// parse_tag: it looks for `"name"` keys of the objects in that array.
-pub fn has_asset(body: &[u8], name: &str) -> bool {
-    let Some(mut pos) = find_key(body, b"\"assets\"") else {
-        return false;
-    };
-    pos = skip_ws(body, pos);
-    if body.get(pos) != Some(&b':') {
-        return false;
-    }
-    pos = skip_ws(body, pos + 1);
-    if body.get(pos) != Some(&b'[') {
-        return false;
-    }
-    pos += 1;
-    let mut depth = 1usize; // inside the array; its objects are depth 2
-    let mut last_key_name = false;
-    while pos < body.len() {
-        match body[pos] {
-            b'"' => {
-                let start = pos + 1;
-                let mut i = start;
-                while i < body.len() && body[i] != b'"' {
-                    if body[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                if i >= body.len() {
-                    return false; // cut off
-                }
-                let s = &body[start..i];
-                pos = i + 1;
-                let after = skip_ws(body, pos);
-                if body.get(after) == Some(&b':') {
-                    last_key_name = depth == 2 && s == b"name";
-                } else {
-                    if last_key_name && depth == 2 && s == name.as_bytes() {
-                        return true;
-                    }
-                    last_key_name = false;
-                }
-                continue;
-            }
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        pos += 1;
-    }
-    false
-}
+#[cfg(test)]
+use core::has_asset;
 
-fn find_key(body: &[u8], key: &[u8]) -> Option<usize> {
-    if body.len() < key.len() {
-        return None;
-    }
-    (0..=body.len() - key.len())
-        .find(|&i| {
-            (i == 0 || matches!(body[i - 1], b'{' | b',' | b' ' | b'\t' | b'\r' | b'\n'))
-                && &body[i..i + key.len()] == key
-        })
-        .map(|i| i + key.len())
-}
-
-fn skip_ws(b: &[u8], mut pos: usize) -> usize {
-    while pos < b.len() && matches!(b[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        pos += 1;
-    }
-    pos
-}
-
-/// The answer to save for a release JSON: the version code when the
-/// release has a Mac build, NO_MAC_BUILD when it has none, NO_ANSWER when
-/// the body has no version.
 pub fn answer(body: &[u8]) -> i32 {
-    let code = core::parse_tag(body);
-    if !core::is_version(code) {
-        return core::NO_ANSWER;
-    }
-    match asset_name(code) {
-        Some(n) if has_asset(body, &n) => code,
-        _ => NO_MAC_BUILD,
-    }
+    core::parse_release(body, "vietype-mac-v")
 }
 
 /// The curl command line. `-q` first: no ~/.curlrc. No redirects, HTTPS
@@ -286,7 +200,7 @@ fn now_s() -> i64 {
 
 thread_local! {
     static STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
-    static BUSY: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE: RefCell<Option<Arc<Request>>> = const { RefCell::new(None) };
 }
 
 fn on() -> bool {
@@ -314,7 +228,7 @@ fn settled() -> i32 {
 fn tick() {
     let mut s = load();
     let now = now_s();
-    let step = core::next(on(), s.notice, BUSY.with(|b| b.get()), settled(), ticks(now), ticks(s.last));
+    let step = core::next(on(), s.notice, ACTIVE.with_borrow(Option::is_some), settled(), ticks(now), ticks(s.last));
     if step == core::WAIT {
         return;
     }
@@ -335,45 +249,63 @@ fn tick() {
 }
 
 fn show_notice() {
-    notice::alert(Style::Info, NOTICE_TITLE, NOTICE_TEXT, &[]);
+    if on() {
+        notice::alert(Style::Info, NOTICE_TITLE, NOTICE_TEXT, &[]);
+    }
 }
 
 fn start_fetch() {
-    BUSY.with(|b| b.set(true));
-    let spawned = std::thread::Builder::new().name("vietype update check".into()).spawn(|| {
-        let code = std::panic::catch_unwind(fetch).unwrap_or(core::NO_ANSWER);
-        app::run_on_main(move || on_answer(code));
+    let request = Arc::new(Request::default());
+    ACTIVE.set(Some(request.clone()));
+    let spawned = std::thread::Builder::new().name("vietype update check".into()).spawn(move || {
+        let code = std::panic::catch_unwind(|| request.run()).unwrap_or(core::NO_ANSWER);
+        app::run_on_main(move || {
+            if finish(&request) && on() {
+                on_answer(code);
+            }
+        });
     });
     if spawned.is_err() {
-        BUSY.with(|b| b.set(false));
+        ACTIVE.set(None);
     }
 }
 
-fn on_answer(code: i32) {
-    BUSY.with(|b| b.set(false));
-    if !on() {
-        return; // turned off while asking: forget the answer
+/// Called on the main thread when the user disables checks or quits.
+pub fn cancel() {
+    if let Some(request) = ACTIVE.take() {
+        request.stop();
     }
+}
+
+fn finish(request: &Arc<Request>) -> bool {
+    ACTIVE.with_borrow_mut(|active| {
+        if active.as_ref().is_some_and(|job| Arc::ptr_eq(job, request)) {
+            *active = None;
+            true
+        } else {
+            false // Cancelled. A later check may already be running.
+        }
+    })
+}
+
+fn on_answer(code: i32) {
     let mut s = load();
-    let next = if core::is_version(code) || code == NO_MAC_BUILD {
-        code
-    } else if s.result.is_some_and(|prev| core::newer(prev, current())) {
-        // Transient offline/network error: keep a previously discovered update.
-        s.result.unwrap_or(core::NO_ANSWER)
-    } else {
-        core::NO_ANSWER
-    };
-    s.result = Some(next);
     let cur = current();
-    let tell = core::tell(s.result.unwrap_or(0), cur, s.told);
+    let next = core::merge_result(s.result.unwrap_or(core::NO_ANSWER), code, cur);
+    s.result = Some(next);
+    let tell = core::tell(next, cur, s.told);
     if tell {
-        s.told = s.result.unwrap_or(0);
+        s.told = next;
     }
     save(&s);
     publish_to_menu();
     if tell {
         let v = core::text(s.told).unwrap_or_default();
-        app::defer(move || announce(&v));
+        app::defer(move || {
+            if on() {
+                announce(&v);
+            }
+        });
     }
 }
 
@@ -431,61 +363,89 @@ pub fn format_utc(unix_s: i64) -> String {
 /// Runs curl once and returns `answer(body)`, or NO_ANSWER. Any thread;
 /// touches no state. Also used by `vietype --check-update`.
 pub fn fetch() -> i32 {
-    let Ok(mut child) = Command::new(CURL)
-        .args(curl_args())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return core::NO_ANSWER;
-    };
-    let Some(mut out) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return core::NO_ANSWER;
-    };
-    let child = Arc::new(Mutex::new(child));
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    {
-        let child = child.clone();
-        let done = done.clone();
-        let _ = std::thread::Builder::new().name("vietype update watchdog".into()).spawn(move || {
-            let (lock, cvar) = &*done;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cvar.wait_timeout_while(guard, Duration::from_secs(WAIT_S), |d| !*d).unwrap_or_else(|e| e.into_inner());
-            if !*guard {
-                if let Ok(mut c) = child.lock() {
-                    let _ = c.kill();
-                }
+    Arc::new(Request::default()).run()
+}
+
+#[derive(Default)]
+struct Request {
+    state: Mutex<RequestState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct RequestState {
+    cancelled: bool,
+    child: Option<Child>,
+}
+
+impl Request {
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancelled = true;
+        if let Some(child) = state.child.as_mut() {
+            let _ = child.kill();
+        }
+        self.done.notify_all();
+    }
+
+    fn run(self: &Arc<Self>) -> i32 {
+        self.run_command(Command::new(CURL).args(curl_args()))
+    }
+
+    fn run_command(self: &Arc<Self>, cmd: &mut Command) -> i32 {
+        let out = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cancelled {
+                return core::NO_ANSWER;
+            }
+            let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+                return core::NO_ANSWER;
+            };
+            let out = child.stdout.take().expect("piped stdout");
+            state.child = Some(child);
+            out
+        };
+        let job = self.clone();
+        let watchdog = std::thread::Builder::new().name("vietype update watchdog".into()).spawn(move || {
+            let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (state, result) = job.done.wait_timeout_while(state, Duration::from_secs(WAIT_S), |s| {
+                s.child.is_some() && !s.cancelled
+            }).unwrap_or_else(|e| e.into_inner());
+            drop(state);
+            if result.timed_out() {
+                job.stop();
             }
         });
-    }
-    let mut body = Vec::with_capacity(64 * 1024);
-    let mut buf = [0u8; 16 * 1024];
-    while body.len() < MAX_BODY {
-        match out.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => body.extend_from_slice(&buf[..n.min(MAX_BODY - body.len())]),
+        let mut body = Vec::with_capacity(64 * 1024);
+        if watchdog.is_err() || out.take(MAX_BODY as u64 + 1).read_to_end(&mut body).is_err() || body.len() > MAX_BODY {
+            self.stop();
         }
-    }
-    drop(out);
-    let status = {
-        let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
-        if body.len() >= MAX_BODY {
-            let _ = c.kill(); // more than we read: stop it
+        // Keep the handle available to cancel and the watchdog even if curl
+        // closes its output before exiting.
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(child) = state.child.as_mut() else { return core::NO_ANSWER };
+            let ok = match child.try_wait() {
+                Ok(None) => {
+                    drop(state);
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Ok(Some(status)) => status.success(),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    false
+                }
+            };
+            state.child = None;
+            self.done.notify_all();
+            if !ok || state.cancelled {
+                return core::NO_ANSWER;
+            }
+            drop(state);
+            return answer(&body);
         }
-        c.wait()
-    };
-    {
-        let (lock, cvar) = &*done;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cvar.notify_all();
-    }
-    match status {
-        // A full read that was cut on purpose still counts: the assets come first.
-        Ok(st) if st.success() || body.len() >= MAX_BODY => answer(&body),
-        _ => core::NO_ANSWER,
     }
 }
 
@@ -551,6 +511,7 @@ mod tests {
 
     #[test]
     fn versions() {
+        assert_eq!(ticks(i64::MAX), i64::MAX);
         assert_eq!(core::parse_version("0.8.0"), V080);
         assert_eq!(current(), core::parse_version(env!("CARGO_PKG_VERSION")));
         assert!(core::is_version(current()));
@@ -596,6 +557,37 @@ mod tests {
         // Whitespace as GitHub pretty-prints it.
         let pretty = b"{\n \"tag_name\" : \"v0.8.1\",\n \"assets\" : [\n  {\n   \"name\" : \"vietype-mac-v0.8.1.zip\"\n  }\n ]\n}";
         assert_eq!(answer(pretty), V081);
+    }
+
+    #[test]
+    fn cancellation_covers_queued_and_completed_requests() {
+        let first = Arc::new(Request::default());
+        ACTIVE.set(Some(first.clone()));
+        cancel();
+        let mut echo = Command::new("/bin/echo");
+        echo.arg(String::from_utf8(release("v0.8.1", &["vietype-mac-v0.8.1.zip"])).unwrap());
+        assert_eq!(first.run_command(&mut echo), core::NO_ANSWER);
+        let next = Arc::new(Request::default());
+        ACTIVE.set(Some(next.clone()));
+        assert!(!finish(&first));
+        assert_eq!(next.run_command(&mut echo), V081);
+        assert!(finish(&next));
+        assert!(!finish(&next));
+    }
+
+    #[test]
+    fn stop_ends_a_running_child_and_the_reader_reaps_it() {
+        let request = Arc::new(Request::default());
+        let job = request.clone();
+        let reader = std::thread::spawn(move || job.run_command(Command::new("/bin/sleep").arg("10")));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while request.state.lock().unwrap().child.is_none() {
+            assert!(Instant::now() < deadline && !reader.is_finished());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        request.stop();
+        assert_eq!(reader.join().unwrap(), core::NO_ANSWER);
+        assert!(request.state.lock().unwrap().child.is_none());
     }
 
     #[test]

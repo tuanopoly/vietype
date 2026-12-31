@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::io::Read;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::features::{self, ShortcutMap};
@@ -324,13 +325,26 @@ fn pick_file(owner: HWND, save: bool, filter: &str, title: &str, name: &str) -> 
     }
 }
 
+fn read_import(reader: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[test]
+fn import_reads_at_most_one_byte_beyond_the_limit() {
+    let bytes = read_import(std::io::repeat(0).take((MAX_IMPORT_BYTES * 2) as u64)).unwrap();
+    assert_eq!(bytes.len(), MAX_IMPORT_BYTES + 1);
+    assert_eq!(read_import(&b"ko=khong"[..]).unwrap(), b"ko=khong");
+}
+
 fn on_import(st: &mut DialogState) {
     let filter = "File gõ tắt (*.txt; *.reg)\0*.txt;*.reg\0Mọi file (*.*)\0*.*\0";
     let Some((path, _)) = pick_file(st.hwnd, false, filter, "Nhập gõ tắt từ file", "") else {
         return;
     };
     // The only file this dialog reads: the one just picked in the open box.
-    let bytes = match std::fs::read(&path) {
+    let bytes = match std::fs::File::open(&path).and_then(read_import) {
         Ok(b) => b,
         Err(e) => {
             show_warning(st.hwnd, &format!("Không đọc được file này: lỗi {}.", e.raw_os_error().unwrap_or(0)));
@@ -353,11 +367,14 @@ fn on_import(st: &mut DialogState) {
         );
         return;
     }
+    if !apply_pending(st) {
+        return;
+    }
     let m = shortcut_text::merge_rows(&mut st.rows, &im.pairs);
     reload_list(st);
     let mut msg = format!(
         "Đã nhập {} gõ tắt: {} mới, {} cập nhật, {} không đổi.",
-        im.pairs.len(),
+        m.added + m.updated + m.same,
         m.added,
         m.updated,
         m.same
@@ -377,6 +394,9 @@ fn on_import(st: &mut DialogState) {
 }
 
 fn on_export(st: &mut DialogState) {
+    if !apply_pending(st) {
+        return;
+    }
     let map = shortcut_text::rows_to_map(&st.rows);
     if map.is_empty() {
         show_warning(st.hwnd, "Danh sách gõ tắt đang trống, không có gì để xuất.");
@@ -384,14 +404,12 @@ fn on_export(st: &mut DialogState) {
     }
     let filter = "File chữ, cho vietype trên Windows và Mac (*.txt)\0*.txt\0\
         File registry của Windows (*.reg)\0*.reg\0";
-    let Some((mut path, index)) = pick_file(st.hwnd, true, filter, "Xuất gõ tắt ra file", "go-tat") else {
+    let Some((path, index)) = pick_file(st.hwnd, true, filter, "Xuất gõ tắt ra file", "go-tat") else {
         return;
     };
     let lower = path.to_lowercase();
-    if index == 2 && !lower.ends_with(".reg") && !lower.ends_with(".txt") {
-        path.push_str(".reg");
-    }
-    let reg = path.to_lowercase().ends_with(".reg");
+    // Only this exact path went through the save dialog's overwrite prompt.
+    let reg = lower.ends_with(".reg") || (index == 2 && !lower.ends_with(".txt"));
     let bytes = if reg {
         shortcut_text::export_reg(&map)
     } else {
@@ -407,6 +425,10 @@ fn on_export(st: &mut DialogState) {
 fn validate_pair(owner: HWND, k: &str, v: &str) -> bool {
     if k.is_empty() || v.is_empty() {
         show_warning(owner, "Mỗi dòng cần có cả cột Gõ và cột Thành.");
+        return false;
+    }
+    if k.contains('=') {
+        show_warning(owner, "Hãy bỏ dấu = trong cột Gõ. vietype dùng dấu này để ngăn cách hai cột.");
         return false;
     }
     for c in k.chars() {
@@ -429,19 +451,22 @@ fn validate_pair(owner: HWND, k: &str, v: &str) -> bool {
 }
 
 fn on_apply(st: &mut DialogState) {
+    apply_pending(st);
+}
+
+fn apply_pending(st: &mut DialogState) -> bool {
     let k = get_edit_text(st.key_edit).trim().to_string();
     let v = features::clean_expansion(&get_edit_text(st.val_edit));
     if k.is_empty() && v.is_empty() {
-        return;
+        return true;
     }
     if !validate_pair(st.hwnd, &k, &v) {
-        return;
+        return false;
     }
     // Update existing row if key matches (case-insensitive) or update selected row if key unchanged.
-    if let Some(existing) = st.rows.iter().position(|(rk, _)| rk.eq_ignore_ascii_case(&k) || {
-        let a: String = rk.chars().map(crate::engine::to_lower_invariant).collect();
-        let b: String = k.chars().map(crate::engine::to_lower_invariant).collect();
-        a == b
+    let folded: Vec<_> = k.chars().map(crate::engine::to_lower_invariant).collect();
+    if let Some(existing) = st.rows.iter().position(|(rk, _)| {
+        rk.chars().map(crate::engine::to_lower_invariant).eq(folded.iter().copied())
     }) {
         st.rows[existing] = (k.clone(), v.clone());
         update_lv_row(st.list, existing, &k, &v);
@@ -455,7 +480,7 @@ fn on_apply(st: &mut DialogState) {
                     features::MAX_SHORTCUTS
                 ),
             );
-            return;
+            return false;
         }
         let idx = st.rows.len();
         st.rows.push((k.clone(), v.clone()));
@@ -468,6 +493,7 @@ fn on_apply(st: &mut DialogState) {
     unsafe {
         win32::SetFocus(st.key_edit);
     }
+    true
 }
 
 fn on_delete(st: &mut DialogState) {
@@ -486,22 +512,8 @@ fn on_delete(st: &mut DialogState) {
 }
 
 fn on_save(st: &mut DialogState) {
-    // If the user typed a new/edited pair in the inputs without clicking "Thêm / Sửa", commit it first.
-    let pending_k = get_edit_text(st.key_edit).trim().to_string();
-    let pending_v = features::clean_expansion(&get_edit_text(st.val_edit));
-    if !pending_k.is_empty() || !pending_v.is_empty() {
-        if !validate_pair(st.hwnd, &pending_k, &pending_v) {
-            return;
-        }
-        let fold_p: String = pending_k.chars().map(crate::engine::to_lower_invariant).collect();
-        if let Some(pos) = st.rows.iter().position(|(rk, _)| {
-            let f: String = rk.chars().map(crate::engine::to_lower_invariant).collect();
-            f == fold_p
-        }) {
-            st.rows[pos] = (pending_k, pending_v);
-        } else {
-            st.rows.push((pending_k, pending_v));
-        }
+    if !apply_pending(st) {
+        return;
     }
 
     let mut map = ShortcutMap::new();
@@ -662,14 +674,13 @@ pub fn show(current: &ShortcutMap, pause_typing: &mut dyn FnMut(bool)) -> Option
 
     let dpi = unsafe {
         let dc = win32::GetDC(std::ptr::null_mut());
-        let v = if !dc.is_null() {
+        if !dc.is_null() {
             let y = win32::GetDeviceCaps(dc, win32::LOGPIXELSY);
             win32::ReleaseDC(std::ptr::null_mut(), dc);
             if y > 0 { y } else { 96 }
         } else {
             96
-        };
-        v
+        }
     };
 
     let win_w = scale(460, dpi);

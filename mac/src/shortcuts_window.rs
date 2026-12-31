@@ -15,8 +15,8 @@
 // text editor cannot, so a longer text is an error with its line number.
 // Errors name the line, in Vietnamese and then English, and select it.
 //
-// Text format, read: a line splits at its first `=` (or, with no `=`, its
-// first tab, so a pasted two-column table works); blank lines are skipped;
+// A shortcut ends at the first `=` or tab, so a pasted two-column table
+// works even if the expansion contains `=`. Blank lines are skipped;
 // no comment syntax (a key may start with #). Written: `key = text`,
 // sorted like the Windows list. A key that contains `=` cannot be written
 // in this format; it could never fire anyway (`=` ends a word), so import
@@ -30,15 +30,8 @@
 // changed), Cmd+X/C/V/A/Z/Shift+Z edit (the accessory app has no Edit
 // menu, so the window handles them itself).
 //
-// Import from a PC: Windows 0.7.0 has no export of its own. It keeps each
-// shortcut as a REG_SZ value under HKCU\Software\vietype\Shortcuts, so the
-// file to bring over is what `reg export HKCU\Software\vietype\Shortcuts
-// go-tat.reg` writes: UTF-16 LE with a BOM (UTF-8 is also read), the
-// "Windows Registry Editor Version 5.00" (or REGEDIT4) header, the
-// [HKEY_CURRENT_USER\Software\vietype\Shortcuts] section, `"ko"="không"`
-// lines with \\ and \" escapes. Values in other sections, non-string
-// values and names that fail is_shortcut_key are skipped and counted, as
-// tray_app.rs load_shortcuts does.
+// Both apps use vietype::shortcut_text for file imports and exports.
+// The editor keeps its own per-line validation for bilingual diagnostics.
 //
 // The on/off switch for shortcuts is not here: Windows has it only in the
 // tray menu (menu.rs "Gõ tắt"). The count line says when it is off, and
@@ -78,6 +71,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use vietype::engine::to_lower_invariant;
+use vietype::shortcut_text::{self, export_reg, export_text, iter_lines, to_text, Imported};
+#[cfg(test)]
+use vietype::shortcut_text::{decode, lines};
 use vietype::features::{self, ShortcutMap, MAX_EXPANSION, MAX_SHORTCUTS, MAX_SHORTCUT_KEY};
 
 use crate::objc::{
@@ -121,34 +117,6 @@ fn utf16_len(s: &str) -> usize {
 
 fn fold(k: &str) -> String {
     k.chars().map(to_lower_invariant).collect()
-}
-
-/// Splits text into lines the way NSTextView counts them: \n, \r\n, \r,
-/// U+2028 and U+2029 each end a line.
-pub fn lines(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < text.len() {
-        let c = text[i..].chars().next().unwrap_or('\0');
-        let n = c.len_utf8();
-        if c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}' {
-            out.push(&text[start..i]);
-            let mut end = i + n;
-            if c == '\r' && b.get(end) == Some(&b'\n') {
-                end += 1;
-            }
-            start = end;
-            i = end;
-            continue;
-        }
-        i += n;
-    }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
 }
 
 /// Where the key ends on a line: the earlier of `=` or tab.
@@ -216,7 +184,7 @@ pub fn parse(text: &str) -> Result<ShortcutMap, Problem> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut count = 0usize;
     let mut first_over = 0usize;
-    for (i, raw) in lines(text).into_iter().enumerate() {
+    for (i, raw) in iter_lines(text).enumerate() {
         let n = i + 1;
         match read_line(n, raw) {
             Line::Blank => {}
@@ -252,19 +220,9 @@ fn format_pair(k: &str, v: &str) -> String {
     format!("{} = {}", k, v)
 }
 
-/// The map as text, sorted like the Windows list, one line each.
-pub fn to_text(map: &ShortcutMap) -> String {
-    let mut s = String::new();
-    for (k, v) in map.sorted_entries() {
-        s.push_str(&format_pair(&k, &v));
-        s.push('\n');
-    }
-    s
-}
-
 /// Non-blank lines (the count shown under the text; cheap, per keystroke).
 pub fn count_lines(text: &str) -> usize {
-    lines(text).into_iter().filter(|l| !l.trim().is_empty()).count()
+    iter_lines(text).filter(|l| !l.trim().is_empty()).count()
 }
 
 /// What `merge` did.
@@ -274,13 +232,14 @@ pub struct Merged {
     pub added: usize,
     pub updated: usize,
     pub same: usize,
+    pub over_limit: usize,
 }
 
 /// Merges pairs into the editor's text: a line with the same key (without
 /// case) gets the new text, other keys are added at the end. Lines that
 /// do not read as a shortcut are kept as they are.
 pub fn merge(text: &str, pairs: &[(String, String)]) -> Merged {
-    let mut out: Vec<String> = lines(text).into_iter().map(str::to_string).collect();
+    let mut out: Vec<String> = iter_lines(text).map(str::to_string).collect();
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
     }
@@ -292,7 +251,8 @@ pub fn merge(text: &str, pairs: &[(String, String)]) -> Merged {
     }
     let mut m = Merged::default();
     for (k, v) in pairs {
-        match at.get(&fold(k)) {
+        let folded = fold(k);
+        match at.get(&folded) {
             Some(&i) => {
                 let same = matches!(read_line(i + 1, &out[i]), Line::Pair(ref ok, ref ov) if ok == k && ov == v);
                 if same {
@@ -302,8 +262,9 @@ pub fn merge(text: &str, pairs: &[(String, String)]) -> Merged {
                     m.updated += 1;
                 }
             }
+            None if at.len() >= MAX_SHORTCUTS => m.over_limit += 1,
             None => {
-                at.insert(fold(k), out.len());
+                at.insert(folded, out.len());
                 out.push(format_pair(k, v));
                 m.added += 1;
             }
@@ -360,171 +321,24 @@ pub fn line_range_utf16(text: &str, n: usize) -> Option<(usize, usize)> {
 
 // ---------------------------------------------------------------- files
 
-/// What an imported file held.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Imported {
-    pub pairs: Vec<(String, String)>,
-    /// Values or lines left out.
-    pub skipped: usize,
-    /// Text files: the line numbers left out (the first few).
-    pub bad_lines: Vec<usize>,
-    /// It was a Windows .reg file.
-    pub from_windows: bool,
-}
-
-/// Bytes to text: UTF-16 LE/BE (BOM, or a NUL-pattern guess for regedit
-/// files without one), UTF-8 with or without a BOM.
-pub fn decode(b: &[u8]) -> String {
-    fn utf16(b: &[u8], le: bool) -> String {
-        let units: Vec<u16> = b
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) })
-            .collect();
-        String::from_utf16_lossy(&units)
-    }
-    let s = if b.starts_with(&[0xFF, 0xFE]) {
-        utf16(&b[2..], true)
-    } else if b.starts_with(&[0xFE, 0xFF]) {
-        utf16(&b[2..], false)
-    } else if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        String::from_utf8_lossy(&b[3..]).into_owned()
-    } else if b.len() >= 4 && b[0] != 0 && b[1] == 0 && b[3] == 0 {
-        utf16(b, true)
-    } else if b.len() >= 4 && b[0] == 0 && b[1] != 0 && b[2] == 0 {
-        utf16(b, false)
-    } else {
-        String::from_utf8_lossy(b).into_owned()
-    };
-    s.trim_start_matches('\u{FEFF}').to_string()
-}
-
-fn is_reg(text: &str) -> bool {
-    lines(text).into_iter().map(str::trim).find(|l| !l.is_empty()).is_some_and(|l| {
-        l.eq_ignore_ascii_case("Windows Registry Editor Version 5.00") || l.eq_ignore_ascii_case("REGEDIT4")
-    })
-}
-
-/// A regedit string: `"..."` with \\ and \" escapes. Returns the text and
-/// what follows the closing quote.
-fn reg_quoted(s: &str) -> Option<(String, &str)> {
-    let mut it = s.char_indices();
-    if it.next()?.1 != '"' {
-        return None;
-    }
-    let mut out = String::new();
-    while let Some((i, c)) = it.next() {
-        match c {
-            '\\' => out.push(it.next()?.1),
-            '"' => return Some((out, &s[i + 1..])),
-            _ => out.push(c),
-        }
-    }
-    None
-}
-
-fn reg_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// A Windows registry export: the REG_SZ values of the ...\vietype\Shortcuts
-/// section, filtered like tray_app.rs load_shortcuts.
-fn parse_reg(text: &str) -> Imported {
-    let mut im = Imported { from_windows: true, ..Default::default() };
-    let mut inside = false;
-    for raw in lines(text) {
-        let l = raw.trim();
-        if l.starts_with('[') {
-            let name = l.trim_start_matches('[').trim_end_matches(']').trim();
-            inside = !name.starts_with('-') && name.to_lowercase().ends_with("\\software\\vietype\\shortcuts");
-            continue;
-        }
-        // Default values (@=) and hex continuation lines are not shortcuts.
-        if !inside || !l.starts_with('"') {
-            continue;
-        }
-        let Some((name, rest)) = reg_quoted(l) else {
-            im.skipped += 1;
-            continue;
-        };
-        let Some(rest) = rest.trim_start().strip_prefix('=') else {
-            im.skipped += 1;
-            continue;
-        };
-        // dword:, hex(..):, a deletion (-): not a REG_SZ.
-        let Some((value, _)) = reg_quoted(rest.trim_start()) else {
-            im.skipped += 1;
-            continue;
-        };
-        let value = features::clean_expansion(&value);
-        if !features::is_shortcut_key(&name) || name.contains('=') || value.is_empty() {
-            im.skipped += 1;
-            continue;
-        }
-        im.pairs.push((name, value));
-    }
-    im
-}
-
-/// Reads a file for import: a Windows .reg export or this window's text.
 pub fn import(bytes: &[u8]) -> Result<Imported, Problem> {
-    let text = decode(bytes);
-    let im = if is_reg(&text) {
-        let im = parse_reg(&text);
-        if im.pairs.is_empty() {
-            return Err(Problem::at(
-                0,
-                "File .reg này không có gõ tắt nào của vietype (mục HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts).".into(),
-                "This .reg file has no vietype shortcuts (the HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts key).".into(),
-            ));
-        }
-        im
+    let im = shortcut_text::import(bytes);
+    if !im.pairs.is_empty() {
+        return Ok(im);
+    }
+    if im.from_windows {
+        Err(Problem::at(
+            0,
+            "File .reg này không có gõ tắt nào của vietype (mục HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts).".into(),
+            "This .reg file has no vietype shortcuts (the HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts key).".into(),
+        ))
     } else {
-        let mut im = Imported::default();
-        for (i, raw) in lines(&text).into_iter().enumerate() {
-            match read_line(i + 1, raw) {
-                Line::Blank => {}
-                Line::Pair(k, v) => im.pairs.push((k, v)),
-                Line::Bad(..) => {
-                    im.skipped += 1;
-                    if im.bad_lines.len() < 5 {
-                        im.bad_lines.push(i + 1);
-                    }
-                }
-            }
-        }
-        if im.pairs.is_empty() {
-            return Err(Problem::at(
-                0,
-                "File này không có dòng gõ tắt nào đọc được. Mỗi dòng cần có dạng: vn = Việt Nam".into(),
-                "This file has no shortcut lines vietype can read. Each line should look like: vn = Việt Nam".into(),
-            ));
-        }
-        im
-    };
-    Ok(im)
-}
-
-/// This window's format, UTF-8.
-pub fn export_text(map: &ShortcutMap) -> Vec<u8> {
-    to_text(map).into_bytes()
-}
-
-/// A Windows registry file (UTF-16 LE with a BOM, CRLF), as regedit writes
-/// it: double-clicking it on a PC puts the shortcuts where vietype for
-/// Windows reads them (at its next start).
-pub fn export_reg(map: &ShortcutMap) -> Vec<u8> {
-    let mut s = String::from("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\vietype\\Shortcuts]\r\n");
-    for (k, v) in map.sorted_entries() {
-        s.push_str(&format!("\"{}\"=\"{}\"\r\n", reg_escape(&k), reg_escape(&v)));
+        Err(Problem::at(
+            0,
+            "File này không có dòng gõ tắt nào đọc được. Mỗi dòng cần có dạng: vn = Việt Nam".into(),
+            "This file has no shortcut lines vietype can read. Each line should look like: vn = Việt Nam".into(),
+        ))
     }
-    s.push_str("\r\n");
-    let mut out = vec![0xFF, 0xFE];
-    for u in s.encode_utf16() {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
-    out
 }
 
 /// The status line under the text when nothing is wrong.
@@ -539,16 +353,17 @@ fn count_message(n: usize, shortcuts_on: bool) -> String {
 }
 
 fn import_message(im: &Imported, m: &Merged) -> String {
+    let imported = m.added + m.updated + m.same;
     let mut vi = format!(
         "Đã nhập {} gõ tắt: {} mới, {} cập nhật, {} không đổi.",
-        im.pairs.len(),
+        imported,
         m.added,
         m.updated,
         m.same
     );
     let mut en = format!(
         "Imported {} shortcuts: {} new, {} updated, {} unchanged.",
-        im.pairs.len(),
+        imported,
         m.added,
         m.updated,
         m.same
@@ -562,6 +377,10 @@ fn import_message(im: &Imported, m: &Merged) -> String {
             vi.push_str(&format!(" Bỏ qua {} dòng (dòng {}).", im.skipped, lines.join(", ")));
             en.push_str(&format!(" Skipped {} lines (line {}).", im.skipped, lines.join(", ")));
         }
+    }
+    if m.over_limit > 0 {
+        vi.push_str(&format!(" Bỏ qua {} mục vì danh sách đã đủ {} gõ tắt.", m.over_limit, MAX_SHORTCUTS));
+        en.push_str(&format!(" Skipped {} because the list already has {} shortcuts.", m.over_limit, MAX_SHORTCUTS));
     }
     vi.push_str(" Bấm Lưu để giữ.");
     en.push_str(" Press Lưu to keep them.");
@@ -1438,6 +1257,18 @@ mod tests {
         let m = merge("a = b", &[]);
         assert_eq!(m.text, "a = b\n");
         assert_eq!(merge("", &[]).text, "");
+    }
+
+    #[test]
+    fn full_list_accepts_updates_and_stays_saveable_after_import() {
+        let base: String = (0..MAX_SHORTCUTS).map(|i| format!("k{i} = old\n")).collect();
+        let changes = import(b"extra = skipped\nK2 = updated\n").unwrap();
+        let merged = merge(&base, &changes.pairs);
+        let saved = parse(&merged.text).unwrap();
+        assert_eq!(saved.len(), MAX_SHORTCUTS);
+        assert_eq!(saved.get("k2"), Some("updated"));
+        assert_eq!((merged.added, merged.updated, merged.over_limit), (0, 1, 1));
+        assert!(import_message(&changes, &merged).contains("Skipped 1"));
     }
 
     fn utf16le(s: &str) -> Vec<u8> {

@@ -70,7 +70,7 @@ if (-not $uFile) {
 # GetOpenFileNameW or GetSaveFileNameW just gave back.
 $fileApi = '\bfs::|std::fs|File::|OpenOptions|CreateFile|WriteFile|ReadFile'
 $pickedIo = @(
-    'let bytes = match std::fs::read(&path) {',
+    'let bytes = match std::fs::File::open(&path).and_then(read_import) {',
     'match std::fs::write(&path, &bytes) {'
 )
 $pickedSeen = @{}

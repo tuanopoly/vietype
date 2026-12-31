@@ -278,6 +278,19 @@ pub fn subscribe(f: impl Fn(&AppState, Changes) + 'static) {
     LISTENERS.with(|l| l.borrow_mut().push(Rc::new(f)));
 }
 
+/// `update` for the flags alone, for the timers that report them every
+/// second: when nothing changed it costs a comparison. `update` copies and
+/// compares the whole state, shortcuts and word list included.
+pub fn update_flags(f: impl FnOnce(&mut Flags)) -> Changes {
+    let now = with(|s| s.flags);
+    let mut next = now;
+    f(&mut next);
+    if next == now {
+        return Changes::NONE;
+    }
+    update(|s| s.flags = next)
+}
+
 /// Changes the state, then runs the listeners with what changed. Returns
 /// the changes (empty if `f` changed nothing).
 pub fn update(f: impl FnOnce(&mut AppState)) -> Changes {
@@ -409,5 +422,12 @@ mod tests {
         assert_eq!(v[0], (true, InputMethod::Vni, Changes::METHOD));
         assert_eq!(v[1], (false, InputMethod::Vni, Changes::ENABLED));
         assert!(!with(|s| s.enabled));
+        // The timers' reports: a listener hears only of a change.
+        seen.borrow_mut().clear();
+        assert!(update_flags(|f| f.tap_running = false).is_empty());
+        assert!(seen.borrow().is_empty());
+        assert_eq!(update_flags(|f| f.tap_running = true), Changes::FLAGS);
+        assert_eq!(seen.borrow().len(), 1);
+        assert!(with(|s| s.flags.tap_running));
     }
 }

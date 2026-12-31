@@ -489,8 +489,12 @@ fn run_command(cmd: Cmd) {
         if cmd == Cmd::On && state::with(|s| s.enabled) {
             app::switch_away_from_vietnamese_im();
         }
-        if cmd == Cmd::UpdateCheck && state::with(|s| s.update_check) {
-            update::check_in_background();
+        if cmd == Cmd::UpdateCheck {
+            if state::with(|s| s.update_check) {
+                update::check_in_background();
+            } else {
+                update::cancel();
+            }
         }
         return;
     }

@@ -9,8 +9,9 @@
 //   features::is_ignored_window on Windows, so the per-app state stays with
 //   the app the user came from. app.rs feeds `on_change` to
 //   state::AppState::app_activated (per-app memory: each bundle id is its own
-//   app). Every switch also resets the composer and warms the
-//   Accessibility connection to the new app (tap::app_switched).
+//   app). Every switch also resets the composer (tap::app_switched) and,
+//   where Vietnamese is on, warms the Accessibility connection to the new
+//   app (tap::warm).
 // - observes sleep/wake and user switching (NSWorkspace) and screen
 //   lock/unlock (the distributed com.apple.screenIsLocked/Unlocked, through
 //   CFNotificationCenter so delivery is immediate even though an accessory
@@ -118,6 +119,9 @@ fn report(app: FrontApp) {
             f(&app);
         }
     });
+    // After the app's saved state is back: an app where Vietnamese is off is
+    // left alone.
+    tap::warm(app.pid);
 }
 
 unsafe fn observe(center: Id, name: Id, f: impl Fn(Id) + 'static) {

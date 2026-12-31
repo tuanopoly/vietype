@@ -122,45 +122,86 @@ pub fn parse_version(s: &str) -> i32 {
     if pos == bytes.len() { code } else { NO_ANSWER }
 }
 
-pub fn parse_tag(body: &[u8]) -> i32 {
-    let key = b"\"tag_name\"";
-    let mut at: Option<usize> = None;
-    if body.len() >= key.len() {
-        for i in 0..=(body.len() - key.len()) {
-            if i > 0
-                && !matches!(
-                    body[i - 1],
-                    b'{' | b',' | b' ' | b'\t' | b'\r' | b'\n'
-                )
-            {
+// Read a JSON string without allocating. The field names, version and asset
+// name are ASCII, so leave escapes intact and require exact matches.
+fn quoted(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let s = s.strip_prefix(b"\"")?;
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            b'"' => return Some((&s[..i], &s[i + 1..])),
+            b'\\' => i += 1,
+            0..=31 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+// Split one member from the rest of an object or array (outer delimiters
+// already removed). Nested values are opaque. Use an explicit stack so deeply
+// nested or truncated input cannot overflow the call stack or leak fields.
+fn next_value(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            b'"' => {
+                let (_, rest) = quoted(&s[i..])?;
+                i = s.len() - rest.len();
                 continue;
             }
-            if &body[i..i + key.len()] == key {
-                at = Some(i + key.len());
-                break;
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b'}' | b']' => {
+                if stack.pop() != Some(s[i]) {
+                    return None;
+                }
             }
+            b',' if stack.is_empty() => break,
+            _ => {}
         }
+        i += 1;
     }
-    let Some(at) = at else {
+    let value = s[..i].trim_ascii();
+    if !stack.is_empty() || value.is_empty() {
+        return None;
+    }
+    let rest = if i == s.len() { &s[i..] } else { s[i + 1..].trim_ascii_start() };
+    if i != s.len() && rest.is_empty() {
+        return None;
+    }
+    Some((value, rest))
+}
+
+fn field<'a>(object: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut s = object.trim_ascii().strip_prefix(b"{")?.strip_suffix(b"}")?.trim_ascii_start();
+    let mut found = None;
+    while !s.is_empty() {
+        let (name, tail) = quoted(s)?;
+        let (value, tail) = next_value(tail.trim_ascii_start().strip_prefix(b":")?)?;
+        if name == key && found.replace(value).is_some() {
+            return None;
+        }
+        s = tail;
+    }
+    found
+}
+
+fn string_field<'a>(object: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let (value, tail) = quoted(field(object, key)?)?;
+    tail.is_empty().then_some(value)
+}
+
+pub fn parse_tag(body: &[u8]) -> i32 {
+    let Some(tag) = string_field(body, b"tag_name") else {
         return NO_ANSWER;
     };
-    let mut pos = skip_space(body, at);
-    if pos >= body.len() || body[pos] != b':' {
-        return NO_ANSWER;
-    }
-    pos = skip_space(body, pos + 1);
-    if pos >= body.len() || body[pos] != b'"' {
-        return NO_ANSWER;
-    }
-    pos += 1;
-    if pos < body.len() && body[pos] == b'v' {
-        pos += 1;
-    }
-    let code = read_version(body, &mut pos);
-    if pos >= body.len() || body[pos] != b'"' {
-        return NO_ANSWER;
-    }
-    code
+    let tag = tag.strip_prefix(b"v").unwrap_or(tag);
+    let mut pos = 0;
+    let code = read_version(tag, &mut pos);
+    if pos == tag.len() { code } else { NO_ANSWER }
 }
 
 pub fn merge_result(prev: i32, code: i32, current: i32) -> i32 {
@@ -173,90 +214,21 @@ pub fn merge_result(prev: i32, code: i32, current: i32) -> i32 {
     }
 }
 
-/// True if the release JSON lists an asset named exactly `expected_name` in its
-/// top-level `"assets"` array. Tracks JSON string boundaries, escapes, and
-/// brace/bracket depth so `"assets"` inside another string or nested object
-/// cannot match.
+/// Match only a direct name of an object in the release's assets array.
 pub fn has_asset(body: &[u8], expected_name: &str) -> bool {
-    let mut pos = skip_ws(body, 0);
-    if body.get(pos) != Some(&b'{') {
+    let Some(mut assets) = field(body, b"assets")
+        .and_then(|s| s.strip_prefix(b"[")?.strip_suffix(b"]"))
+    else {
         return false;
-    }
-    pos += 1;
-    let mut depth = 1usize; // 1 = top-level release object
-    let mut in_assets_array = false;
-    let mut last_key_assets = false;
-    let mut last_key_name = false;
-
-    while pos < body.len() {
-        match body[pos] {
-            b'"' => {
-                let start = pos + 1;
-                let mut i = start;
-                while i < body.len() && body[i] != b'"' {
-                    if body[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                if i >= body.len() {
-                    return false;
-                }
-                let s = &body[start..i];
-                pos = i + 1;
-                let after = skip_ws(body, pos);
-                let is_key = body.get(after) == Some(&b':');
-                if !in_assets_array {
-                    if is_key {
-                        last_key_assets = depth == 1 && s == b"assets";
-                    } else {
-                        last_key_assets = false;
-                    }
-                } else if is_key {
-                    // depth 1 = release object, depth 2 = "assets" array, depth 3 = asset object
-                    last_key_name = depth == 3 && s == b"name";
-                } else {
-                    if last_key_name && depth == 3 && s == expected_name.as_bytes() {
-                        return true;
-                    }
-                    last_key_name = false;
-                }
-                continue;
-            }
-            b'[' => {
-                if !in_assets_array && depth == 1 && last_key_assets {
-                    in_assets_array = true;
-                }
-                last_key_assets = false;
-                last_key_name = false;
-                depth += 1;
-            }
-            b'{' => {
-                last_key_assets = false;
-                last_key_name = false;
-                depth += 1;
-            }
-            b']' | b'}' => {
-                last_key_assets = false;
-                last_key_name = false;
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-                if in_assets_array && depth == 1 {
-                    return false;
-                }
-                if depth == 0 {
-                    return false;
-                }
-            }
-            b':' | b' ' | b'\t' | b'\r' | b'\n' => {}
-            _ => {
-                last_key_assets = false;
-                last_key_name = false;
-            }
+    };
+    while !assets.is_empty() {
+        let Some((asset, tail)) = next_value(assets) else {
+            return false;
+        };
+        if string_field(asset, b"name") == Some(expected_name.as_bytes()) {
+            return true;
         }
-        pos += 1;
+        assets = tail;
     }
     false
 }
@@ -272,21 +244,6 @@ pub fn parse_release(body: &[u8], asset_prefix: &str) -> i32 {
     } else {
         NO_PLATFORM_BUILD
     }
-}
-
-fn skip_ws(b: &[u8], mut pos: usize) -> usize {
-    while pos < b.len() && matches!(b[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        pos += 1;
-    }
-    pos
-}
-
-fn skip_space(b: &[u8], mut pos: usize) -> usize {
-    let end = (pos + 16).min(b.len());
-    while pos < end && matches!(b[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        pos += 1;
-    }
-    pos
 }
 
 fn read_version(b: &[u8], pos: &mut usize) -> i32 {
@@ -515,7 +472,11 @@ fn fetch() -> i32 {
                         (body.len() - total) as u32,
                         &mut read,
                     );
-                    if ok == 0 || read == 0 {
+                    if ok == 0 {
+                        total = 0;
+                        break;
+                    }
+                    if read == 0 {
                         break;
                     }
                     total += read as usize;

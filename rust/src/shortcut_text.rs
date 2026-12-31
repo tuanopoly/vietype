@@ -2,8 +2,8 @@
 // macOS shortcuts window (mac/src/shortcuts_window.rs). Pure text and bytes only: the dialog
 // reads and writes the file the user picked, this module never touches a file.
 //
-// Text (.txt): one shortcut per line, `key = text`. A line splits at its first `=`, or with
-// no `=` at its first tab, so a pasted two-column table works. Blank lines are skipped and
+// Text (.txt): one shortcut per line, `key = text`. A line splits at the first `=` or tab,
+// so a pasted two-column table works. Blank lines are skipped and
 // there is no comment syntax. Written as UTF-8, sorted like the list; read as UTF-8 or
 // UTF-16 (with or without a BOM).
 //
@@ -22,6 +22,8 @@ pub struct Imported {
     pub pairs: Vec<(String, String)>,
     // Lines or values left out.
     pub skipped: usize,
+    // First five rejected line numbers for the text editor's import message.
+    pub bad_lines: Vec<usize>,
     // It was a Windows .reg file.
     pub from_windows: bool,
 }
@@ -45,46 +47,50 @@ fn utf16_len(s: &str) -> usize {
 
 // \n, \r\n, \r, U+2028 and U+2029 each end a line.
 pub fn lines(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let b = text.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < text.len() {
-        let c = text[i..].chars().next().unwrap_or('\0');
-        let n = c.len_utf8();
-        if c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}' {
-            out.push(&text[start..i]);
-            let mut end = i + n;
-            if c == '\r' && b.get(end) == Some(&b'\n') {
-                end += 1;
-            }
-            start = end;
-            i = end;
-            continue;
+    iter_lines(text).collect()
+}
+
+pub fn iter_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
         }
-        i += n;
+        let Some((at, sep)) = text.match_indices(['\n', '\r', '\u{2028}', '\u{2029}']).next() else {
+            return Some(std::mem::take(&mut text));
+        };
+        let line = &text[..at];
+        text = &text[at + sep.len()..];
+        if sep == "\r" {
+            text = text.strip_prefix('\n').unwrap_or(text);
+        }
+        Some(line)
+    })
+}
+
+// A shortcut can start with đ or another non-ASCII letter. For BOM-less
+// files look for the byte order of the separators, not just the first key.
+fn utf16_le(bytes: &[u8]) -> Option<bool> {
+    let sample = bytes.as_chunks::<2>().0.iter().take(128);
+    let (mut le, mut be) = (0, 0);
+    for pair in sample {
+        match pair {
+            [b'=' | b'\t' | b'\n' | b'\r', 0] => return Some(true),
+            [0, b'=' | b'\t' | b'\n' | b'\r'] => return Some(false),
+            [1..=127, 0] => le += 1,
+            [0, 1..=127] => be += 1,
+            _ => {}
+        }
     }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
+    (le.max(be) >= 2 && le != be).then_some(le > be)
 }
 
 // Bytes to text: UTF-16 LE/BE (BOM, or a NUL-pattern guess for files without one), UTF-8
 // with or without a BOM.
 pub fn decode(b: &[u8]) -> String {
     fn utf16(b: &[u8], le: bool) -> String {
-        let units: Vec<u16> = b
-            .chunks_exact(2)
-            .map(|c| {
-                if le {
-                    u16::from_le_bytes([c[0], c[1]])
-                } else {
-                    u16::from_be_bytes([c[0], c[1]])
-                }
-            })
-            .collect();
-        String::from_utf16_lossy(&units)
+        let decode = if le { u16::from_le_bytes } else { u16::from_be_bytes };
+        let units = b.as_chunks::<2>().0.iter().copied().map(decode);
+        char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
     }
     let s = if b.starts_with(&[0xFF, 0xFE]) {
         utf16(&b[2..], true)
@@ -92,14 +98,16 @@ pub fn decode(b: &[u8]) -> String {
         utf16(&b[2..], false)
     } else if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(&b[3..]).into_owned()
-    } else if b.len() >= 4 && b[0] != 0 && b[1] == 0 && b[3] == 0 {
-        utf16(b, true)
-    } else if b.len() >= 4 && b[0] == 0 && b[1] != 0 && b[2] == 0 {
-        utf16(b, false)
+    } else if let Some(le) = utf16_le(b) {
+        utf16(b, le)
     } else {
         String::from_utf8_lossy(b).into_owned()
     };
-    s.trim_start_matches('\u{FEFF}').to_string()
+    if s.starts_with('\u{FEFF}') {
+        s.trim_start_matches('\u{FEFF}').to_string()
+    } else {
+        s
+    }
 }
 
 fn separator_at(line: &str) -> Option<usize> {
@@ -119,20 +127,26 @@ fn read_line(raw: &str) -> Option<Result<(String, String), ()>> {
         return Some(Err(()));
     };
     let key = line[..at].trim();
-    let value: String = line[at + 1..]
+    Some(checked_pair(key, &line[at + 1..]).ok_or(()))
+}
+
+fn checked_pair(key: &str, text: &str) -> Option<(String, String)> {
+    if !features::is_shortcut_key(key) || key.contains('=') {
+        return None;
+    }
+    let value: String = text
         .chars()
         .filter(|&c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}')
         .collect();
     let value = value.trim();
-    if !features::is_shortcut_key(key) || value.is_empty() || utf16_len(value) > features::MAX_EXPANSION {
-        return Some(Err(()));
+    if value.is_empty() || utf16_len(value) > features::MAX_EXPANSION {
+        return None;
     }
-    Some(Ok((key.to_string(), features::clean_expansion(value))))
+    Some((key.to_string(), value.to_string()))
 }
 
 fn is_reg(text: &str) -> bool {
-    lines(text)
-        .into_iter()
+    iter_lines(text)
         .map(str::trim)
         .find(|l| !l.is_empty())
         .is_some_and(|l| {
@@ -149,7 +163,10 @@ fn reg_quoted(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     while let Some((i, c)) = it.next() {
         match c {
-            '\\' => out.push(it.next()?.1),
+            '\\' => match it.next()?.1 {
+                c @ ('\\' | '"') => out.push(c),
+                _ => return None,
+            },
             '"' => return Some((out, &s[i + 1..])),
             _ => out.push(c),
         }
@@ -167,11 +184,11 @@ fn parse_reg(text: &str) -> Imported {
         ..Default::default()
     };
     let mut inside = false;
-    for raw in lines(text) {
+    for raw in iter_lines(text) {
         let l = raw.trim();
         if l.starts_with('[') {
-            let name = l.trim_start_matches('[').trim_end_matches(']').trim();
-            inside = !name.starts_with('-') && name.to_lowercase().ends_with("\\software\\vietype\\shortcuts");
+            inside = l.eq_ignore_ascii_case(r"[HKEY_CURRENT_USER\Software\vietype\Shortcuts]")
+                || l.eq_ignore_ascii_case(r"[HKCU\Software\vietype\Shortcuts]");
             continue;
         }
         if !inside || !l.starts_with('"') {
@@ -185,16 +202,19 @@ fn parse_reg(text: &str) -> Imported {
             im.skipped += 1;
             continue;
         };
-        let Some((value, _)) = reg_quoted(rest.trim_start()) else {
+        let Some((value, tail)) = reg_quoted(rest.trim_start()) else {
             im.skipped += 1;
             continue;
         };
-        let value = features::clean_expansion(&value);
-        if !features::is_shortcut_key(&name) || name.contains('=') || value.is_empty() {
+        let tail = tail.trim_start();
+        if !tail.is_empty() && !tail.starts_with(';') {
             im.skipped += 1;
             continue;
         }
-        im.pairs.push((name, value));
+        match checked_pair(&name, &value) {
+            Some(pair) => im.pairs.push(pair),
+            None => im.skipped += 1,
+        }
     }
     im
 }
@@ -207,11 +227,16 @@ pub fn import(bytes: &[u8]) -> Imported {
         return parse_reg(&text);
     }
     let mut im = Imported::default();
-    for raw in lines(&text) {
+    for (i, raw) in iter_lines(&text).enumerate() {
         match read_line(raw) {
             None => {}
             Some(Ok(pair)) => im.pairs.push(pair),
-            Some(Err(())) => im.skipped += 1,
+            Some(Err(())) => {
+                im.skipped += 1;
+                if im.bad_lines.len() < 5 {
+                    im.bad_lines.push(i + 1);
+                }
+            }
         }
     }
     im
@@ -224,7 +249,10 @@ pub fn to_text(map: &ShortcutMap) -> String {
         if k.contains('=') {
             continue;
         }
-        s.push_str(&format!("{} = {}\n", k, v));
+        s.push_str(&k);
+        s.push_str(" = ");
+        s.push_str(&v);
+        s.push('\n');
     }
     s
 }
@@ -260,7 +288,8 @@ pub fn merge_rows(rows: &mut Vec<(String, String)>, pairs: &[(String, String)]) 
     }
     let mut m = Merged::default();
     for (k, v) in pairs {
-        match at.get(&fold(k)) {
+        let folded = fold(k);
+        match at.get(&folded) {
             Some(&i) => {
                 if rows[i].0 == *k && rows[i].1 == *v {
                     m.same += 1;
@@ -274,7 +303,7 @@ pub fn merge_rows(rows: &mut Vec<(String, String)>, pairs: &[(String, String)]) 
                     m.over_limit += 1;
                     continue;
                 }
-                at.insert(fold(k), rows.len());
+                at.insert(folded, rows.len());
                 rows.push((k.clone(), v.clone()));
                 m.added += 1;
             }

@@ -529,9 +529,20 @@ static class RealWindowTest
             swallow = false;
             guard = "vietype-test|";
 
+            bool chromium = name == "Chrome" || name == "Edge";
+            if (chromium)
+            {
+                // Type into the capped box before any other field can start
+                // the browser's accessibility provider.
+                if (!NextBox(name, "m")) return;
+                Real(name + " first field", 3, "toois", "tối");
+                Tap(0x73); // F4 clears the page and returns to its first field.
+                if (!WaitTitle("vietype-test|t|", 5000)) { Fail(name + ": could not return to the first field"); return; }
+            }
             Console.WriteLine("-- {0}: normal box, read back from the page", name);
             Real(name, 2, "tieengs vieetj ", "tiếng việt ");
             Real(name, 2, "dduwowngf", "đường");
+            Real(name, 2, "em zaayj ", "em zậy ");
             Real(name, 2, "I need to test this now ", "I need to test this now ");
             // The same kind of line with no pause between the keys.
             keyPause = 0;
@@ -540,10 +551,10 @@ static class RealWindowTest
 
             if (!NextBox(name, "m")) return;
             Real(name, 3, "abcdef", "abc");
-            if (autocomplete)
+            if (autocomplete || chromium)
             {
-                // A Win32 edit box says when it is full. The letters in it stay, a mark key
-                // still changes them, and the word ends at the first letter the box drops.
+                // Win32 and Chromium expose the length and limit. A mark key can
+                // still change a full word. A dropped letter must end the word.
                 Console.WriteLine("-- {0}: box that takes 3 characters", name);
                 Real(name, 3, "toois", "tối");
                 Real(name, 3, "vieetj", "viê");
@@ -555,11 +566,21 @@ static class RealWindowTest
                 Real(name, 3, "tool<", "to");
                 Real(name, 3, "toois!!", "too");
                 Real(name, 3, "tooi !", "tôi");
+                if (chromium)
+                {
+                    keyPause = 0;
+                    try
+                    {
+                        Real(name + " no pause", 3, "toois", "tối");
+                        Real(name + " no pause", 3, "vieetj", "viê");
+                        Real(name + " no pause", 3, "nguoiwf", "ngu");
+                    }
+                    finally { keyPause = 15; }
+                }
             }
             else
             {
-                // A web page does not say when a box is full, so the app cannot know that the
-                // box dropped a character. This is a known limit since v0.3.1.
+                // Other browser hosts may not expose maxlength.
                 Console.WriteLine("-- {0}: box with maxlength=3", name);
                 Limit(name, 3, "toois", "tối", "ối");
                 Limit(name, 3, "vieetj", "viê", "ệt");

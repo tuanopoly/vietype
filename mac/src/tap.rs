@@ -11,7 +11,16 @@
 // when it stops seeing keys the system saw (`DeafWatch`), and after wake,
 // screen unlock and a return to this user session (`on_system`, fed by
 // apps.rs). Re-creating makes the new tap first and only then drops the old
-// one, so a failure leaves the old tap in place.
+// one.
+//
+// Permission: an active tap whose Accessibility permission is taken away
+// can hold up every key and click on the Mac, and macOS does not tell the
+// app (developer.apple.com/forums/thread/844416). app.rs checks the
+// permission every second and calls `suspend`, which drops the tap. Nothing
+// in here enables a tap without the permission, and a tap that cannot be
+// re-created is dropped too: a refused CGEventTapCreate is the surest sign
+// that the permission is gone (AXIsProcessTrusted can stay true after the
+// app was removed from the list). `recreate` brings the tap back.
 #![allow(non_upper_case_globals)]
 
 use std::cell::Cell;
@@ -19,9 +28,9 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::Instant;
 
-use crate::ax::Ax;
+use crate::ax::{Ax, Selection};
 use crate::ffi::*;
-use crate::hook::{classify, Decision, Hook, KeyIn, ModEvent, Mods, Out};
+use crate::hook::{classify, Decision, Hook, Key, KeyIn, ModEvent, Mods, Out};
 use crate::inject::{after_select, as_replace, web_range, Post};
 
 /// Written to kCGEventSourceUserData on every event we post ("VTYP").
@@ -112,8 +121,36 @@ impl DeafWatch {
     }
 }
 
+/// What the watch does about the tap's port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortAction {
+    /// It works, or it was dropped on purpose (`suspend`).
+    Leave,
+    /// macOS disabled it: enable it again.
+    Enable,
+    /// The port is dead: make a new tap.
+    Recreate,
+    /// The permission is gone: drop the tap.
+    Suspend,
+}
+
+/// `trusted` is asked only when something needs repair: a tap must never be
+/// enabled again without the permission.
+pub fn port_action(suspended: bool, valid: bool, enabled: bool, trusted: impl FnOnce() -> bool) -> PortAction {
+    if suspended || (valid && enabled) {
+        PortAction::Leave
+    } else if !trusted() {
+        PortAction::Suspend
+    } else if valid {
+        PortAction::Enable
+    } else {
+        PortAction::Recreate
+    }
+}
+
 struct TapState {
     hook: Hook,
+    /// Null while suspended.
     port: CFMachPortRef,
     /// The port's run-loop source (removed when the tap is re-created).
     src: CFRunLoopSourceRef,
@@ -121,6 +158,9 @@ struct TapState {
     verbose: bool,
     reenabled: u32,
     recreated: u32,
+    /// The tap was dropped because the permission is gone. app.rs asks for
+    /// a new one (`recreate`) when it is back.
+    suspended: bool,
     started: Instant,
     /// The last key-down the callback saw (not our own).
     last_key: Instant,
@@ -167,7 +207,7 @@ pub fn set_window_paused(slot: u8, on: bool) {
     if was_paused != paused {
         with_hook(|h| {
             h.paused = paused;
-            h.reset();
+            h.lost_track();
         });
     }
 }
@@ -180,7 +220,13 @@ pub fn is_running() -> bool {
 /// True if the tap exists and macOS has it enabled right now.
 pub fn is_enabled() -> bool {
     let p = TAP.with(|t| t.get());
-    !p.is_null() && unsafe { CGEventTapIsEnabled((*p).port) }
+    !p.is_null() && unsafe { !(*p).port.is_null() && CGEventTapIsEnabled((*p).port) }
+}
+
+/// True while the tap is dropped for want of the permission.
+pub fn is_suspended() -> bool {
+    let p = TAP.with(|t| t.get());
+    !p.is_null() && unsafe { (*p).suspended }
 }
 
 /// Runs `f` on the tap's Hook (to apply settings). None if there is no tap
@@ -232,13 +278,24 @@ fn with_state<R>(f: impl FnOnce(&mut TapState) -> R) -> Option<R> {
     Some(f(unsafe { &mut *p }))
 }
 
-/// A new app came to the front (apps.rs): forget the word (while keeping
-/// reopen-word armed), invalidate cached AX element metadata, and open the
-/// Accessibility connection to it now rather than on its first edit.
+/// A new app came to the front (apps.rs): forget the word and what was
+/// known about the focused element.
 pub fn app_switched(pid: i32) {
     with_state(|st| {
-        st.hook.on_app_switch();
+        st.hook.on_app_switch(i64::from(pid));
         st.ax.invalidate_cache();
+    });
+}
+
+/// Opens the Accessibility connection to the app in front (apps.rs, app.rs)
+/// now rather than on its first edit. Not while no key can change text:
+/// Chromium and Electron apps build their whole accessibility tree as soon
+/// as someone asks.
+pub fn warm(pid: i32) {
+    with_state(|st| {
+        if st.suspended || !st.hook.active() {
+            return;
+        }
         if let Some(us) = st.ax.warm_app(pid) {
             if st.verbose {
                 eprintln!("AX warm-up: pid {} in {} us", pid, us);
@@ -250,7 +307,7 @@ pub fn app_switched(pid: i32) {
 /// Is the focused element of `pid` a secure text field (apps.rs, for the
 /// secure-input watch)? None without a tap or an answer.
 pub fn focused_is_password(pid: i32) -> Option<bool> {
-    with_state(|st| st.ax.focused_is_password(pid)).flatten()
+    with_state(|st| if st.suspended { None } else { st.ax.focused_is_password(pid) }).flatten()
 }
 
 /// Sleep, wake, screen lock and user switching (apps.rs).
@@ -277,43 +334,73 @@ pub fn on_system(e: SystemEvent) {
         match (action, ok) {
             (SystemAction::Forget, _) => "word forgotten",
             (SystemAction::Refresh, true) => "tap re-created",
-            (SystemAction::Refresh, false) => "tap re-creation failed, old tap re-enabled",
+            (SystemAction::Refresh, false) => "tap re-creation failed, tap dropped",
         }
     );
 }
 
-/// Makes a new event tap for the running state and drops the old one. On
-/// failure (no permission) the old tap stays and is re-enabled. False if
-/// there is no tap or it could not be re-created.
+/// Makes a new event tap for the running state and drops the old one. When
+/// macOS refuses (no permission), the old tap is dropped as well and the
+/// tap is suspended: call again later. False if there is no tap or it could
+/// not be re-created.
 pub fn recreate() -> bool {
     with_state(|st| unsafe { recreate_state(st) }).unwrap_or(false)
 }
 
+/// The Accessibility permission is gone (app.rs): drops the tap, so keys and
+/// clicks no longer wait for it. `recreate` ends it.
+pub fn suspend() {
+    with_state(|st| unsafe { suspend_state(st) });
+}
+
+unsafe fn suspend_state(st: &mut TapState) {
+    if !st.suspended {
+        st.hook.forget();
+        st.ax.invalidate_cache();
+        st.ax.web = None;
+        drop_port(st);
+        st.suspended = true;
+    }
+}
+
 unsafe fn recreate_state(st: &mut TapState) -> bool {
+    if !ax_trusted_no_prompt() {
+        suspend_state(st);
+        return false;
+    }
     let state = st as *mut TapState;
     st.hook.forget();
-    let Some((port, src)) = create_port(state) else {
-        if !st.port.is_null() {
-            CGEventTapEnable(st.port, true);
-        }
+    st.ax.invalidate_cache();
+    st.ax.web = None;
+    let new = create_port(state);
+    drop_port(st);
+    st.suspended = new.is_none();
+    let Some((port, src)) = new else {
         return false;
     };
-    let rl = CFRunLoopGetMain();
-    if !st.src.is_null() {
-        CFRunLoopRemoveSource(rl, st.src, kCFRunLoopCommonModes);
-        CFRunLoopSourceInvalidate(st.src);
-        CFRelease(st.src as CFTypeRef);
-    }
-    if !st.port.is_null() {
-        CGEventTapEnable(st.port, false);
-        CFMachPortInvalidate(st.port);
-        CFRelease(st.port as CFTypeRef);
-    }
     st.port = port;
     st.src = src;
     st.recreated += 1;
     st.last_key = Instant::now();
     true
+}
+
+/// Turns the tap off and lets go of it.
+unsafe fn drop_port(st: &mut TapState) {
+    let port = std::mem::replace(&mut st.port, ptr::null_mut());
+    let src = std::mem::replace(&mut st.src, ptr::null_mut());
+    if !port.is_null() {
+        CGEventTapEnable(port, false);
+    }
+    if !src.is_null() {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+        CFRunLoopSourceInvalidate(src);
+        CFRelease(src as CFTypeRef);
+    }
+    if !port.is_null() {
+        CFMachPortInvalidate(port);
+        CFRelease(port as CFTypeRef);
+    }
 }
 
 const EVENTS: CGEventMask = mask(kCGEventKeyDown)
@@ -398,19 +485,20 @@ unsafe fn post_outs(st: &TapState, proxy: CGEventTapProxy, original: CGEventRef,
 /// Posts an edit. When the probe for this edit found a Safari web field
 /// (Path::Replace), an edit that deletes goes out as an AX selection of the
 /// old characters plus one text event (see inject.rs), using the caret and
-/// text the probe already read: no second read. Anything else, or an AX
-/// failure, uses the plain key path.
+/// text the probe already read. An unsupported selection uses the plain
+/// key path. A timeout leaves the selection unknown.
 unsafe fn post_edit(st: &mut TapState, proxy: CGEventTapProxy, original: CGEventRef, outs: &[Out]) {
     if let Some(w) = st.ax.web.take() {
         if let Some(r) = as_replace(outs) {
             let t = Instant::now();
             let range = web_range(w.caret, &w.before, r.delete);
-            let selected = range.is_some_and(|rg| st.ax.select(&w, rg));
+            let selection = range.map(|rg| st.ax.select(&w, rg));
             if st.verbose {
-                let what = match (range, selected) {
-                    (None, _) => "caret too close to the start",
-                    (Some(_), false) => "selection failed, key path",
-                    (Some(_), true) => "selected",
+                let what = match selection {
+                    None => "caret too close to the start",
+                    Some(Selection::TimedOut) => "selection timed out",
+                    Some(Selection::Unsupported) => "selection failed, key path",
+                    Some(Selection::Applied) => "selected",
                 };
                 eprintln!(
                     "webkit: delete {} -> {} units: {} ({} us, {} us waiting for Safari)",
@@ -421,7 +509,7 @@ unsafe fn post_edit(st: &mut TapState, proxy: CGEventTapProxy, original: CGEvent
                     st.ax.waited_us
                 );
             }
-            if selected {
+            if selection == Some(Selection::Applied) {
                 for p in after_select(&r) {
                     match p {
                         Post::Units(u) => post_key(proxy, st.source, UNICODE_KEYCODE, &u),
@@ -431,11 +519,10 @@ unsafe fn post_edit(st: &mut TapState, proxy: CGEventTapProxy, original: CGEvent
                 }
                 return;
             }
-            if range.is_none() {
-                // The field does not hold the characters to replace. The key path
-                // is known to corrupt Safari fields, so edit nothing: let the key
-                // through as typed and start a new word.
-                st.hook.reset();
+            if matches!(selection, None | Some(Selection::TimedOut)) {
+                // The range was invalid or the app may still apply the
+                // selection. Extra backspaces could delete unrelated text.
+                st.hook.lost_track();
                 post_outs(st, proxy, original, &[Out::Replay]);
                 return;
             }
@@ -456,15 +543,26 @@ extern "C" fn on_event(
             IN_CALLBACK.with(|c| c.set(false));
         }
     }
-    IN_CALLBACK.with(|c| c.set(true));
+    // Accessibility calls can run a nested event loop. Avoid taking a
+    // second mutable reference to the tap while the first is in use.
+    if IN_CALLBACK.with(|c| c.replace(true)) {
+        return event;
+    }
     let _inside = Inside;
     let st = unsafe { &mut *(refcon as *mut TapState) };
+    if st.suspended || st.port.is_null() {
+        return event;
+    }
     if etype == kCGEventTapDisabledByTimeout || etype == kCGEventTapDisabledByUserInput {
-        unsafe { CGEventTapEnable(st.port, true) };
         st.hook.forget();
-        st.reenabled += 1;
-        if st.verbose {
-            eprintln!("tap re-enabled after {:#x} ({} times)", etype, st.reenabled);
+        // Without the permission it stays off, which lets every key through,
+        // until the watch drops it.
+        if ax_trusted_no_prompt() {
+            unsafe { CGEventTapEnable(st.port, true) };
+            st.reenabled += 1;
+            if st.verbose {
+                eprintln!("tap re-enabled after {:#x} ({} times)", etype, st.reenabled);
+            }
         }
         return event;
     }
@@ -495,7 +593,8 @@ unsafe fn handle(st: &mut TapState, proxy: CGEventTapProxy, etype: CGEventType, 
             let app = CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID);
             // Not CGEventGetTimestamp: on Apple Silicon it counts Mach ticks, not ns.
             let ms = st.started.elapsed().as_millis() as u64;
-            match st.hook.on_flags_with(mods_of(flags), ms, app, secure_input(), &mut st.ax) {
+            let secure = st.hook.active() && secure_input();
+            match st.hook.on_flags_with(mods_of(flags), ms, app, secure, &mut st.ax) {
                 ModEvent::Edit(outs) => {
                     post_edit(st, proxy, ptr::null_mut(), &outs);
                     st.ax.last_out = Instant::now();
@@ -528,21 +627,32 @@ unsafe fn handle(st: &mut TapState, proxy: CGEventTapProxy, etype: CGEventType, 
                 }
                 return event;
             }
-            let mut buf = [0u16; 8];
-            let mut len: UniCharCount = 0;
-            CGEventKeyboardGetUnicodeString(event, buf.len(), &mut len, buf.as_mut_ptr());
-            let len = len.min(buf.len());
-            let key = classify(keycode, &buf[..len]);
-            buf.fill(0);
+            let active = st.hook.active();
+            let secure = active && secure_input();
+            let shortcut = flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate) != 0;
+            // Modifier tracking and toggles need only the keycode. Leave
+            // Unicode text untouched when the hook cannot use it.
+            let key = if active && !secure && !shortcut {
+                let mut buf = [0u16; 8];
+                let mut len: UniCharCount = 0;
+                CGEventKeyboardGetUnicodeString(event, buf.len(), &mut len, buf.as_mut_ptr());
+                let key = classify(keycode, &buf[..len.min(buf.len())]);
+                buf.fill(0);
+                key
+            } else {
+                Key::Other
+            };
             let k = KeyIn {
                 key,
-                shortcut: flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate) != 0,
+                shortcut,
                 app: CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID),
-                secure: secure_input(),
+                secure,
                 keycode,
                 alt_only,
             };
-            st.ax.note_app(k.app);
+            if active && !secure {
+                st.ax.note_app(k.app);
+            }
             let d = st.hook.handle_key_with(k, &mut st.ax);
             st.ax.last_out = Instant::now();
             let r = match d {
@@ -571,25 +681,40 @@ unsafe fn handle(st: &mut TapState, proxy: CGEventTapProxy, etype: CGEventType, 
 }
 
 extern "C" fn on_watch(_timer: CFRunLoopTimerRef, info: *mut c_void) {
+    if IN_CALLBACK.with(Cell::get) {
+        return;
+    }
     let st = unsafe { &mut *(info as *mut TapState) };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { watch(st) }));
 }
 
 /// Every WATCH_SECONDS: re-enable a disabled tap, re-create an invalid or
-/// deaf one.
+/// deaf one, drop one that has lost its permission.
 unsafe fn watch(st: &mut TapState) {
-    if st.port.is_null() || CFMachPortIsValid(st.port) == 0 {
-        let ok = recreate_state(st);
-        eprintln!("vietype: tap port invalid: {}", if ok { "re-created" } else { "re-creation failed" });
-        return;
-    }
-    if !CGEventTapIsEnabled(st.port) {
-        CGEventTapEnable(st.port, true);
-        st.hook.forget();
-        st.reenabled += 1;
-        if st.verbose {
-            eprintln!("tap re-enabled by the watch ({} times)", st.reenabled);
+    let valid = !st.port.is_null() && CFMachPortIsValid(st.port) != 0;
+    let enabled = valid && CGEventTapIsEnabled(st.port);
+    match port_action(st.suspended, valid, enabled, ax_trusted_no_prompt) {
+        PortAction::Leave => {}
+        PortAction::Enable => {
+            CGEventTapEnable(st.port, true);
+            st.hook.forget();
+            st.reenabled += 1;
+            if st.verbose {
+                eprintln!("tap re-enabled by the watch ({} times)", st.reenabled);
+            }
         }
+        PortAction::Recreate => {
+            let ok = recreate_state(st);
+            eprintln!("vietype: tap port invalid: {}", if ok { "re-created" } else { "re-creation failed" });
+            return;
+        }
+        PortAction::Suspend => {
+            suspend_state(st);
+            eprintln!("vietype: tap dropped: Accessibility permission is gone");
+        }
+    }
+    if st.suspended {
+        return;
     }
     if secure_input() || !st.session_active {
         st.excuse_at = Some(Instant::now());
@@ -604,19 +729,27 @@ unsafe fn watch(st: &mut TapState) {
             system_age,
             tap_age,
             st.deaf.alarms,
-            if ok { "re-created" } else { "re-creation failed" }
+            if ok { "re-created" } else { "re-creation failed, dropped" }
         );
     }
 }
 
 extern "C" fn on_warm(timer: CFRunLoopTimerRef, info: *mut c_void) {
+    if IN_CALLBACK.with(Cell::get) {
+        return;
+    }
     let _ = std::panic::catch_unwind(|| {
         let st = unsafe { &mut *(info as *mut TapState) };
+        if st.suspended {
+            unsafe { CFRunLoopTimerInvalidate(timer) };
+            return;
+        }
         // The first AX call into an app costs ~40 ms: pay it here, not on a key.
         // AX calls fail until the run loop has spun, so this retries until the
-        // system-wide element names the focused app.
-        let front = st.ax.warm_up();
-        if front.is_some() || !st.ax.enabled && !st.ax.web_edits || st.started.elapsed().as_secs() > 10 {
+        // system-wide element names the focused app. While Vietnamese is off
+        // there is nothing to warm (`warm` does it when it is switched on).
+        let front = if st.hook.active() { st.ax.warm_up() } else { None };
+        if front.is_some() || !st.hook.active() || !st.ax.enabled && !st.ax.web_edits || st.started.elapsed().as_secs() > 10 {
             if st.verbose {
                 eprintln!("AX warm-up: focused app {:?} after {} ms", front, st.started.elapsed().as_millis());
             }
@@ -642,6 +775,7 @@ pub fn start(hook: Hook, verbose: bool, ax: Ax, on_toggle: fn(bool)) -> Result<(
         verbose,
         reenabled: 0,
         recreated: 0,
+        suspended: false,
         started: now,
         last_key: now,
         excuse_at: None,
@@ -717,6 +851,81 @@ mod tests {
         for e in [DidWake, ScreensDidWake, ScreenUnlocked, SessionActive] {
             assert_eq!(system_action(e), Refresh, "{:?}", e);
         }
+    }
+
+    #[test]
+    fn nested_events_pass_through_without_borrowing_the_tap() {
+        IN_CALLBACK.with(|inside| {
+            inside.set(true);
+            let event = ptr::dangling_mut();
+            // The outer callback holds the state. A nested one cannot use it.
+            assert_eq!(on_event(ptr::null_mut(), kCGEventKeyDown, event, ptr::null_mut()), event);
+            assert!(inside.replace(false));
+        });
+    }
+
+    #[test]
+    fn a_tap_is_never_enabled_without_the_permission() {
+        use PortAction::*;
+        let yes = || true;
+        let no = || false;
+        let never = || -> bool { panic!("asked although nothing needs repair") };
+        assert_eq!(port_action(false, true, true, never), Leave);
+        assert_eq!(port_action(false, true, false, yes), Enable);
+        assert_eq!(port_action(false, false, false, yes), Recreate);
+        // macOS turned the tap off, or its port died, because the permission
+        // went away: enabling it again would hold up every key.
+        assert_eq!(port_action(false, true, false, no), Suspend);
+        assert_eq!(port_action(false, false, false, no), Suspend);
+        // Dropped on purpose: only app.rs brings it back.
+        assert_eq!(port_action(true, false, false, never), Leave);
+    }
+
+    #[test]
+    fn suspending_lets_go_of_the_port_and_the_watch_leaves_it() {
+        // A plain Mach port stands in for the tap's: no event tap is made.
+        extern "C" {
+            fn CFMachPortCreate(
+                allocator: CFAllocatorRef,
+                callout: *const c_void,
+                context: *const c_void,
+                should_free: *mut Boolean,
+            ) -> CFMachPortRef;
+        }
+        fn toggled(_: bool) {}
+        let now = Instant::now();
+        let mut st = TapState {
+            hook: Hook::new(vietype::engine::InputMethod::Telex, None),
+            port: unsafe { CFMachPortCreate(kCFAllocatorDefault, ptr::null(), ptr::null(), ptr::null_mut()) },
+            src: ptr::null_mut(),
+            source: ptr::null_mut(),
+            verbose: false,
+            reenabled: 0,
+            recreated: 0,
+            suspended: false,
+            started: now,
+            last_key: now,
+            excuse_at: None,
+            session_active: true,
+            deaf: DeafWatch::default(),
+            ax: Ax::new(false, false, false, 0.03),
+            on_toggle: toggled,
+        };
+        let port = st.port;
+        assert!(!port.is_null());
+        unsafe {
+            CFRetain(port as CFTypeRef); // to look at it afterwards
+            st.src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0);
+            suspend_state(&mut st);
+            assert!(st.suspended && st.port.is_null() && st.src.is_null());
+            assert_eq!(CFMachPortIsValid(port), 0, "the port is dead, so macOS drops the tap");
+            CFRelease(port as CFTypeRef);
+            // Neither a second report nor the watch touches it again.
+            suspend_state(&mut st);
+            watch(&mut st);
+        }
+        assert!(st.suspended && st.port.is_null());
+        assert_eq!((st.reenabled, st.recreated, st.deaf.alarms), (0, 0, 0));
     }
 
     #[test]

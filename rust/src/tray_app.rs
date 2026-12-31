@@ -140,10 +140,7 @@ pub mod crash {
         keyboard_hook::unhook_global();
         let hwnd = TRAY_HWND_GLOBAL.swap(std::ptr::null_mut(), Ordering::SeqCst);
         if !hwnd.is_null() {
-            let mut nid = win32::NOTIFYICONDATAW::default();
-            nid.cbSize = std::mem::size_of::<win32::NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = TRAY_ICON_ID;
+            let nid = tray_icon_data(hwnd);
             unsafe {
                 win32::Shell_NotifyIconW(win32::NIM_DELETE, &nid);
             }
@@ -313,6 +310,29 @@ pub fn run_main() {
     }
 }
 
+#[derive(Default)]
+struct UpdateProcess {
+    cancelled: bool,
+    child: Option<Child>,
+}
+
+impl UpdateProcess {
+    fn start(&mut self, spawn: impl FnOnce() -> std::io::Result<Child>) -> bool {
+        if self.cancelled {
+            return false;
+        }
+        self.child = spawn().ok();
+        self.child.is_some()
+    }
+
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+        }
+    }
+}
+
 pub struct TrayApp {
     hook: KeyboardHook,
     app_memory: AppStateTracker,
@@ -338,6 +358,7 @@ pub struct TrayApp {
     skip_next_click: bool,
     startup_checked: bool,
     shortcuts: ShortcutMap,
+    pending_shortcut_deletes: Vec<String>,
     english_words: WordList,
 
     elevated: bool,
@@ -355,7 +376,7 @@ pub struct TrayApp {
     update_busy: bool,
     update_balloon: bool,
     settled: i32,
-    update_child: Arc<Mutex<Option<Child>>>,
+    update_child: Arc<Mutex<UpdateProcess>>,
 
     usage: Usage,
     usage_loaded: bool,
@@ -403,6 +424,7 @@ impl TrayApp {
             skip_next_click: false,
             startup_checked: false,
             shortcuts: features::default_shortcuts(),
+            pending_shortcut_deletes: Vec::new(),
             english_words: WordList::new(),
 
             elevated: is_elevated(),
@@ -420,7 +442,7 @@ impl TrayApp {
             update_busy: false,
             update_balloon: false,
             settled: 0,
-            update_child: Arc::new(Mutex::new(None)),
+            update_child: Arc::default(),
 
             usage: Usage::new(),
             usage_loaded: false,
@@ -442,7 +464,7 @@ impl TrayApp {
 
         // Load language tables on a short-lived background thread so typing works immediately.
         let slot = self.tables_slot.clone();
-        let _ = std::thread::Builder::new()
+        let loader = std::thread::Builder::new()
             .name("vietype table loader".to_string())
             .spawn(move || {
                 let loaded = LangModel::from_resource().ok().map(Arc::new);
@@ -454,6 +476,10 @@ impl TrayApp {
                     unsafe { win32::PostMessageW(w, WM_APP_TABLES, 0, 0) };
                 }
             });
+
+        if loader.is_err() {
+            self.tables_failed = true;
+        }
 
         let first_run = win32::HkcuKey::open_read(SETTINGS_KEY).is_none();
         self.load_settings();
@@ -556,6 +582,9 @@ impl TrayApp {
         }
 
         self.check_loaded_tables();
+        if self.tables_failed {
+            self.warn_about_tables();
+        }
 
         if let Err(err) = self.hook.install() {
             return Err(ErrorInfo::win32(
@@ -697,7 +726,7 @@ impl TrayApp {
                 }
             } else if msg == WM_APP_UPDATE {
                 self.update_busy = false;
-                if self.update_on {
+                if self.update_on && self.update_child.lock().is_ok_and(|state| !state.cancelled) {
                     self.update_answer(lparam as i32);
                 }
             } else if timer == HOOK_TIMER {
@@ -914,6 +943,13 @@ impl TrayApp {
     }
 
     fn handle_foreground_event(&mut self, hwnd_fg: HWND) {
+        // Out-of-context events can arrive after a newer activation. Keys
+        // already sample the foreground directly. Don't discard their word
+        // or load the language setting of a window that no longer has focus.
+        if hwnd_fg != unsafe { win32::GetForegroundWindow() } {
+            return;
+        }
+        self.hook.foreground_changed(hwnd_fg);
         let (exe, shell) = self.get_real_app_exe(hwnd_fg);
         let mut refresh = !shell && self.watch_integrity(hwnd_fg);
         let saved = exe.as_deref().and_then(|e| self.app_memory.on_app_activated(e));
@@ -1033,6 +1069,9 @@ impl TrayApp {
     }
 
     fn edit_shortcuts(&mut self) {
+        if self.elevated {
+            return;
+        }
         let current = self.shortcuts.clone();
         let hook_ptr = &mut self.hook as *mut KeyboardHook;
         let mut pause = |on: bool| {
@@ -1043,9 +1082,17 @@ impl TrayApp {
         let updated = shortcuts_dialog::show(&current, &mut pause);
         self.hook.paused = false;
         if let Some(map) = updated {
+            queue_shortcut_deletes(&mut self.pending_shortcut_deletes, &current, &map);
             self.shortcuts = map.clone();
             self.hook.set_shortcuts(map);
-            save_shortcuts(&self.shortcuts);
+            if let Err(code) = save_shortcuts(&self.shortcuts, Some(&mut self.pending_shortcut_deletes)) {
+                let message = win32::to_wide(&format!(
+                    "Windows báo lỗi {} khi lưu gõ tắt. Bạn có thể xuất danh sách ra file trước khi thoát vietype.",
+                    code
+                ));
+                let title = win32::to_wide("vietype");
+                unsafe { win32::MessageBoxW(self.hwnd, message.as_ptr(), title.as_ptr(), win32::MB_OK) };
+            }
         }
     }
 
@@ -1113,10 +1160,7 @@ impl TrayApp {
             }
         }
 
-        let mut nid = win32::NOTIFYICONDATAW::default();
-        nid.cbSize = std::mem::size_of::<win32::NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = TRAY_ICON_ID;
+        let mut nid = tray_icon_data(self.hwnd);
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = if self.hook.enabled { self.icon_on } else { self.icon_off };
         win32::write_wide_buf(&mut nid.szTip, &tip);
@@ -1164,10 +1208,7 @@ impl TrayApp {
         if !self.tray_added || self.hwnd.is_null() {
             return;
         }
-        let mut nid = win32::NOTIFYICONDATAW::default();
-        nid.cbSize = std::mem::size_of::<win32::NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = TRAY_ICON_ID;
+        let nid = tray_icon_data(self.hwnd);
         unsafe { win32::Shell_NotifyIconW(win32::NIM_DELETE, &nid) };
         self.tray_added = false;
     }
@@ -1204,71 +1245,56 @@ impl TrayApp {
     }
 
     fn start_update_check(&mut self) {
-        self.update_busy = true;
-        let hwnd_raw = self.hwnd as usize;
         let exe = self.own_exe_path.clone();
-        let child_slot = self.update_child.clone();
-        let _ = std::thread::Builder::new()
+        self.update_child = Arc::default();
+        let slot = self.update_child.clone();
+        self.update_busy = std::thread::Builder::new()
             .name("vietype update check".to_string())
             .spawn(move || {
+                // Serialize launch with cancellation. A user can disable checks
+                // after this worker is scheduled but before it starts.
+                let started = slot.lock().is_ok_and(|mut state| {
+                    state.start(|| {
+                        Command::new(&exe)
+                            .arg(update_check::CHILD_SWITCH)
+                            .creation_flags(win32::CREATE_NO_WINDOW)
+                            .spawn()
+                    })
+                });
                 let mut code = update_check::NO_ANSWER;
-                if let Ok(child) = Command::new(&exe)
-                    .arg(update_check::CHILD_SWITCH)
-                    .creation_flags(win32::CREATE_NO_WINDOW)
-                    .spawn()
-                {
-                    if let Ok(mut g) = child_slot.lock() {
-                        *g = Some(child);
-                    }
+                if started {
                     let deadline = Instant::now() + Duration::from_millis(update_check::WAIT_MS as u64);
-                    loop {
-                        let done = {
-                            if let Ok(mut g) = child_slot.lock() {
-                                if let Some(ref mut ch) = *g {
-                                    match ch.try_wait() {
-                                        Ok(Some(status)) => {
-                                            code = status.code().unwrap_or(update_check::NO_ANSWER);
-                                            true
-                                        }
-                                        Ok(None) => false,
-                                        Err(_) => true,
-                                    }
-                                } else {
-                                    true
-                                }
-                            } else {
-                                true
+                    while let Ok(mut state) = slot.lock() {
+                        let Some(child) = &mut state.child else { break };
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                code = status.code().unwrap_or(update_check::NO_ANSWER);
                             }
-                        };
-                        if done {
-                            break;
-                        }
-                        if Instant::now() >= deadline {
-                            if let Ok(mut g) = child_slot.lock() {
-                                if let Some(ref mut ch) = *g {
-                                    let _ = ch.kill();
-                                    let _ = ch.wait();
-                                }
+                            Ok(None) if Instant::now() < deadline => {
+                                drop(state);
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
                             }
-                            break;
+                            _ => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
                         }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    if let Ok(mut g) = child_slot.lock() {
-                        *g = None;
+                        state.child = None;
+                        break;
                     }
                 }
-                unsafe {
-                    win32::PostMessageW(hwnd_raw as HWND, WM_APP_UPDATE, 0, code as isize);
+                let hwnd = TRAY_HWND_GLOBAL.load(Ordering::SeqCst);
+                if !hwnd.is_null() {
+                    unsafe { win32::PostMessageW(hwnd, WM_APP_UPDATE, 0, code as isize) };
                 }
-            });
+            })
+            .is_ok();
     }
 
     fn stop_update_check(&mut self) {
-        if let Ok(mut g) = self.update_child.lock() {
-            if let Some(ref mut ch) = *g {
-                let _ = ch.kill();
-            }
+        if let Ok(mut state) = self.update_child.lock() {
+            state.cancel();
         }
     }
 
@@ -1324,11 +1350,7 @@ impl TrayApp {
             if !too_many {
                 for (name, kind, data) in k.enum_values() {
                     let ok = if kind == win32::REG_SZ {
-                        let u16s: Vec<u16> = data
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        let s = win32::from_wide_slice(&u16s);
+                        let s = win32::registry_string(&data);
                         self.usage.load(&name, &s)
                     } else {
                         false
@@ -1560,7 +1582,7 @@ impl TrayApp {
         let Some(k) = win32::HkcuKey::open_read(SHORTCUTS_KEY) else {
             self.shortcuts = features::default_shortcuts();
             self.hook.set_shortcuts(self.shortcuts.clone());
-            save_shortcuts(&self.shortcuts);
+            let _ = save_shortcuts(&self.shortcuts, None);
             return;
         };
         let mut map = ShortcutMap::new();
@@ -1568,11 +1590,7 @@ impl TrayApp {
             if !features::is_shortcut_key(&name) || kind != win32::REG_SZ {
                 continue;
             }
-            let u16s: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let val = features::clean_expansion(&win32::from_wide_slice(&u16s));
+            let val = features::clean_expansion(&win32::registry_string(&data));
             if !val.is_empty() {
                 map.insert(name, val);
             }
@@ -1639,10 +1657,19 @@ impl Drop for TrayApp {
             self.icon_off = std::ptr::null_mut();
         }
         ACTIVE_APP.with(|c| {
-            if c.get() == (self as *mut TrayApp) {
+            if std::ptr::eq(c.get(), self) {
                 c.set(std::ptr::null_mut());
             }
         });
+    }
+}
+
+fn tray_icon_data(hwnd: HWND) -> win32::NOTIFYICONDATAW {
+    win32::NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<win32::NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
     }
 }
 
@@ -1680,13 +1707,46 @@ fn save_app_state(exe_name: &str, on: bool) {
     }
 }
 
-fn save_shortcuts(map: &ShortcutMap) {
-    win32::HkcuKey::delete_tree(SHORTCUTS_KEY);
-    if let Ok(k) = win32::HkcuKey::create(SHORTCUTS_KEY) {
-        for (key, val) in map.iter() {
-            let _ = k.set_string(key, val);
+fn queue_shortcut_deletes(pending: &mut Vec<String>, previous: &ShortcutMap, map: &ShortcutMap) {
+    // A failed save leaves the edited list in memory. Retry any outstanding
+    // removals unless the user has since put the shortcut back.
+    pending.retain(|name| !map.contains_key(name));
+    for (name, _) in previous.iter() {
+        if !map.contains_key(name) {
+            pending.push(name.to_owned());
         }
     }
+}
+
+fn save_shortcuts(map: &ShortcutMap, pending: Option<&mut Vec<String>>) -> Result<(), i32> {
+    let (key, created) = win32::HkcuKey::create_with_disposition(SHORTCUTS_KEY)?;
+    // Seed defaults only on first creation. A failed read of an existing
+    // key must never replace the user's values.
+    if pending.is_none() && !created {
+        return Ok(());
+    }
+    write_shortcuts(map, pending, |k, v| key.set_string(k, v), |k| key.delete_value(k))
+}
+
+fn write_shortcuts(
+    map: &ShortcutMap,
+    pending: Option<&mut Vec<String>>,
+    mut write: impl FnMut(&str, &str) -> Result<(), i32>,
+    mut remove: impl FnMut(&str) -> Result<(), i32>,
+) -> Result<(), i32> {
+    // Write first. Only remove shortcuts the user saw and chose to delete.
+    for (name, value) in map.iter() {
+        write(name, value)?;
+    }
+    if let Some(pending) = pending {
+        while let Some(name) = pending.last() {
+            match remove(name) {
+                Ok(()) | Err(win32::ERROR_FILE_NOT_FOUND) => { pending.pop(); }
+                Err(code) => return Err(code),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn startup_path() -> Option<String> {
@@ -1890,7 +1950,7 @@ fn is_elevated() -> bool {
 // Renders a DPI-aware 32-bit ARGB rounded-square V/E tray icon with 4x4 supersampling.
 pub fn make_icon(on: bool) -> HICON {
     let size = unsafe { win32::GetSystemMetrics(win32::SM_CXSMICON) }.clamp(16, 64) as usize;
-    let mask_stride = ((size + 31) / 32) * 4;
+    let mask_stride = size.div_ceil(32) * 4;
     let header_size = 40usize;
     let xor_size = size * size * 4;
     let and_size = mask_stride * size;
@@ -2007,4 +2067,68 @@ extern "system" fn on_foreground_event(
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         app.handle_foreground_event(hwnd_fg);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_before_launch_prevents_the_update_process() {
+        let mut state = UpdateProcess::default();
+        state.cancel();
+        assert!(!state.start(|| panic!("cancelled check launched")));
+        let mut fresh = UpdateProcess::default();
+        assert!(!fresh.start(|| Err(std::io::ErrorKind::NotFound.into())));
+        assert!(fresh.child.is_none());
+    }
+
+    #[test]
+    fn registry_values_end_at_the_first_nul() {
+        let bytes: Vec<_> = "Việt Nam\0ignored".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(win32::registry_string(&bytes), "Việt Nam");
+        assert_eq!(win32::registry_string(&[0, 216, 0]), "\u{fffd}");
+    }
+
+    #[test]
+    fn shortcut_removals_only_follow_successful_writes() {
+        let mut old = ShortcutMap::new();
+        old.insert("ko".into(), "không".into());
+        old.insert("vn".into(), "Việt Nam".into());
+        let mut edited = ShortcutMap::new();
+        edited.insert("VN".into(), "Việt Nam".into());
+        let mut pending = Vec::new();
+        queue_shortcut_deletes(&mut pending, &old, &edited);
+        let failed = write_shortcuts(&edited, Some(&mut pending), |_, _| Err(5), |_| panic!("removed after failed write"));
+        assert_eq!(failed, Err(5));
+        // The edit window now shows the new list, even though the save failed.
+        queue_shortcut_deletes(&mut pending, &edited, &edited);
+        let mut removed = Vec::new();
+        write_shortcuts(&edited, Some(&mut pending), |_, _| Ok(()), |key| {
+            removed.push(key.to_owned());
+            Ok(())
+        }).unwrap();
+        assert_eq!(removed, ["ko"]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn failed_removals_can_be_retried_or_undone() {
+        let empty = ShortcutMap::new();
+        let mut pending = vec!["ko".to_owned(), "dc".to_owned(), "vn".to_owned()];
+        let failed = write_shortcuts(&empty, Some(&mut pending), |_, _| Ok(()), |name| {
+            if name == "vn" { Ok(()) } else { Err(5) }
+        });
+        assert_eq!(failed, Err(5));
+        assert_eq!(pending, ["ko", "dc"]);
+        let mut restored = ShortcutMap::new();
+        restored.insert("KO".into(), "không".into());
+        queue_shortcut_deletes(&mut pending, &empty, &restored);
+        assert_eq!(pending, ["dc"]);
+        write_shortcuts(&restored, Some(&mut pending), |_, _| Ok(()), |name| {
+            assert_eq!(name, "dc");
+            Err(win32::ERROR_FILE_NOT_FOUND)
+        }).unwrap();
+        assert!(pending.is_empty());
+    }
 }
